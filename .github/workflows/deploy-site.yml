@@ -1,0 +1,41 @@
+# Builds the web client and deploys it to browser.csbaird.com on every merge to main.
+# Needs one repository secret: CLOUDFLARE_API_TOKEN, a Cloudflare API token made from the
+# "Edit Cloudflare Workers" template.
+name: Deploy site
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "client/**"
+      - "proto/**"
+      - "site/**"
+      - "scripts/build-client.sh"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/**"
+      - ".github/workflows/deploy-site.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-site
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Install wasm-bindgen-cli
+        run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
+      - name: Build the client
+        run: ./scripts/build-client.sh
+      - name: Deploy
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          command: deploy -c site/wrangler.jsonc

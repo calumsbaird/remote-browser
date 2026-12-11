@@ -23,5 +23,6 @@ features = [
   "CanvasRenderingContext2d", "ImageBitmap", "Blob", "BlobPropertyBag", "DomRect",
   "WebSocket", "BinaryType", "MessageEvent", "CloseEvent", "Event", "EventTarget",
   "MouseEvent", "PointerEvent", "WheelEvent", "KeyboardEvent", "InputEvent", "ClipboardEvent", "DataTransfer",
-  "Location", "Navigator", "console", "CssStyleDeclaration", "AddEventListenerOptions", "FocusOptions", "Storage", "DomTokenList",
+  "Location", "Navigator", "HtmlIFrameElement", "Node", "NodeList", "Text", "ShadowRoot", "ShadowRootInit", "ShadowRootMode",
+  "Url", "HtmlTextAreaElement", "HtmlSelectElement", "Performance", "console", "CssStyleDeclaration", "AddEventListenerOptions", "FocusOptions", "Storage", "DomTokenList",
 ]

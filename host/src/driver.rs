@@ -48,6 +48,7 @@ struct Driver {
     unacked: Option<(u32, i64)>,
     url: String,
     title: String,
+    mirror: crate::mirror::Mirror,
 }
 
 pub async fn run(cdp: Cdp, mut events: mpsc::UnboundedReceiver<Event>, mut cmds: mpsc::Receiver<Cmd>, opts: Options) -> Result<()> {
@@ -62,6 +63,7 @@ pub async fn run(cdp: Cdp, mut events: mpsc::UnboundedReceiver<Event>, mut cmds:
         unacked: None,
         url: String::new(),
         title: String::new(),
+        mirror: Default::default(),
     };
     d.start().await?;
     loop {
@@ -105,6 +107,7 @@ impl Driver {
     async fn activate(&mut self, target: &str) -> Result<()> {
         if let Some((_, s)) = self.active.take() {
             self.cdp.fire("Page.stopScreencast", json!({}), Some(&s));
+            self.mirror.stop(&self.cdp, &s);
         }
         self.unacked = None;
         let r = self.cdp.call("Target.attachToTarget", json!({ "targetId": target, "flatten": true }), None).await?;
@@ -120,7 +123,18 @@ impl Driver {
         self.apply_view().await?;
         self.restart_screencast().await?;
         self.send_page().await;
+        self.restart_mirror();
         Ok(())
+    }
+
+    /// Start page mirroring afresh (a new tab, document or viewer), if the viewer wants it.
+    fn restart_mirror(&mut self) {
+        let (Some(s), Some((_, tx))) = (self.session().map(str::to_string), self.client.as_ref()) else { return };
+        if self.mirror.on {
+            self.mirror.start(&self.cdp, &s, tx.clone());
+        } else {
+            self.mirror.stop(&self.cdp, &s);
+        }
     }
 
     async fn apply_view(&mut self) -> Result<()> {
@@ -230,6 +244,12 @@ impl Driver {
                     self.send_page().await;
                 }
             }
+            "Page.frameNavigated" => {
+                // A new document in the main frame: the capture script went with the old one.
+                if ev.session.as_deref() == self.session() && ev.params["frame"]["parentId"].is_null() {
+                    self.restart_mirror();
+                }
+            }
             "Page.javascriptDialogOpening" => {
                 // Dialogs do not come across yet. Dismiss them so the page does not hang.
                 let msg = ev.params["message"].as_str().unwrap_or_default().to_string();
@@ -252,12 +272,18 @@ impl Driver {
                 }
                 self.send(ToClient::Hello { version: rb_proto::VERSION }).await;
                 self.send_page().await;
+                // A new viewer asks for mirroring itself.
+                self.mirror.on = false;
+                self.restart_mirror();
             }
             Cmd::Disconnect { id } => {
                 if self.client.as_ref().map(|(c, _)| *c == id).unwrap_or(false) {
                     info!(client = id, "viewer left");
                     self.client = None;
                     self.ack_pending();
+                    if let Some(s) = self.session().map(str::to_string) {
+                        self.mirror.stop(&self.cdp, &s);
+                    }
                 }
             }
             Cmd::Msg { id, msg } => {
@@ -308,6 +334,30 @@ impl Driver {
             }
             ToHost::Go(NavAction::Reload) => self.cdp.fire("Page.reload", json!({}), s),
             ToHost::Go(NavAction::Stop) => self.cdp.fire("Page.stopLoading", json!({}), s),
+            ToHost::Refresh => self.restart_screencast().await?,
+            ToHost::Mirror { on } => {
+                self.mirror.on = on;
+                self.restart_mirror();
+            }
+            ToHost::MirrorMouse { node, ox, oy, mut mouse } => {
+                let Some(s) = s else { return Ok(()) };
+                // Where that node is on the real page now; the same offset into it, kept inside it.
+                if let Some(r) = self.mirror.rect(&self.cdp, s, node).await? {
+                    mouse.x = (r.x + (ox as f64).clamp(0.0, (r.w - 1.0).max(0.0))) as f32;
+                    mouse.y = (r.y + (oy as f64).clamp(0.0, (r.h - 1.0).max(0.0))) as f32;
+                    self.cdp.fire("Input.dispatchMouseEvent", mouse_params(&mouse), Some(s));
+                }
+            }
+            ToHost::MirrorScroll { node, x, y } => {
+                if let Some(s) = s {
+                    self.mirror.scroll(&self.cdp, s, node, x, y);
+                }
+            }
+            ToHost::MirrorFetch { url } => {
+                if let (Some(s), Some((_, tx))) = (s, &self.client) {
+                    self.mirror.fetch(&self.cdp, s, url, tx.clone());
+                }
+            }
             ToHost::Go(dir) => {
                 let h = self.cdp.call("Page.getNavigationHistory", json!({}), s).await?;
                 let i = h["currentIndex"].as_i64().unwrap_or(0) + if dir == NavAction::Back { -1 } else { 1 };

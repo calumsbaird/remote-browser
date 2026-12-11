@@ -10,6 +10,9 @@
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; overflow: hidden; background: #1e1e1e; font: 15px/1.5 system-ui, sans-serif; }
   #screen { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; background: #fff; }
+  /* The mirrored page. Sandboxed without scripts: nothing from the page runs here. */
+  #mirror { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; display: none; background: #fff; }
+  #mirror.on { display: block; }
   #keys { position: fixed; left: 0; top: 0; width: 1px; height: 1px; opacity: 0; border: 0; padding: 0; }
 
   /* The one control on the page: drag it anywhere, tap it for the panel. */
@@ -42,6 +45,7 @@
 </head>
 <body>
 <canvas id="screen"></canvas>
+<iframe id="mirror" title="Page" sandbox="allow-same-origin" referrerpolicy="no-referrer" srcdoc="<!doctype html><html><head><meta http-equiv=&quot;Content-Security-Policy&quot; content=&quot;default-src &#39;none&#39;; img-src blob: data:; style-src &#39;unsafe-inline&#39; blob:; font-src blob: data:; media-src &#39;none&#39;; frame-src &#39;none&#39;; object-src &#39;none&#39;; form-action &#39;none&#39;; base-uri &#39;none&#39;&quot;></head><body></body></html>"></iframe>
 <input id="keys" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="Keyboard input">
 
 <button id="handle" title="Options (drag to move)" aria-label="Options" aria-controls="panel" aria-expanded="false">&#9776;<span class="dot"></span></button>
@@ -64,6 +68,7 @@
 
   <h2>Settings</h2>
   <label><input type="checkbox" id="cmd-ctrl"> Command key acts as Ctrl (Mac)</label>
+  <label><input type="checkbox" id="mirror-on"> Mirror the page instead of streaming images (experimental)</label>
   <p><button id="reset-handle" class="plain">Put the options button back in the corner</button></p>
 
   <h2>What it is</h2>
@@ -91,7 +96,8 @@ cargo run --release -p rb-host</pre>
   <h2>How it works</h2>
   <ul>
     <li>The browser runs on the host. This page shows the result and sends your input.</li>
-    <li>Today the host streams the page as images. Streaming the whole window, and mirroring the page where that is faster and safe, come next.</li>
+    <li>By default the host streams the page as images.</li>
+    <li>With mirroring on, the host sends the page's structure and styles instead, and this page rebuilds it locally, so text is sharp and scrolling is instant. None of the site's code runs here and nothing loads from the site: images and fonts come from your host. Video, canvas and embedded frames switch back to images while they are on screen.</li>
   </ul>
 
   <h2>Open source</h2>

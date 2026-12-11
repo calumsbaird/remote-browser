@@ -77,7 +77,7 @@ async fn viewer_sees_frames_and_drives_the_browser() {
     let url = mock_browser(log.clone()).await;
     let (cdp, events) = Cdp::connect(&url).await.unwrap();
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(64);
-    tokio::spawn(driver::run(cdp, events, cmd_rx, driver::Options { jpeg_quality: 70, output: None }));
+    tokio::spawn(driver::run(cdp, events, cmd_rx, driver::Options { jpeg_quality: 70, output: None, video: false }));
 
     let client_dir = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../client/web"));
     let app = server::router(client_dir, "tok".into(), cmd_tx);
@@ -98,7 +98,7 @@ async fn viewer_sees_frames_and_drives_the_browser() {
 
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?t=tok")).await.unwrap();
     let send = |m: ToHost| Message::Binary(rb_proto::encode(&m).into());
-    ws.send(send(ToHost::Hello { version: rb_proto::VERSION, width: 800, height: 600, scale: 2.0 })).await.unwrap();
+    ws.send(send(ToHost::Hello { version: rb_proto::VERSION, width: 800, height: 600, scale: 2.0, video: false })).await.unwrap();
 
     assert_eq!(next_msg(&mut ws).await, ToClient::Hello { version: rb_proto::VERSION });
     assert!(matches!(next_msg(&mut ws).await, ToClient::Page { url, title, tabs: 1 } if url == "https://example.com/" && title == "Example"));

@@ -1,5 +1,6 @@
-//! Drives one browser over CDP for one viewer at a time: streams the active tab as
-//! JPEG frames, applies input, and follows new tabs.
+//! Drives one browser over CDP for one viewer at a time: streams the active tab (as H.264
+//! video of its private display where it has one and the viewer can decode it, otherwise as
+//! JPEG frames), applies input, and follows new tabs.
 //!
 //! The driver knows nothing about the network. A transport (the local WebSocket
 //! server today, HP2P later) hands it a [`Cmd::Connect`] with a channel for
@@ -12,6 +13,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::cdp::{Cdp, Event};
+use crate::video::{self, Codec, Encoder, Out};
 
 pub type ClientId = u64;
 
@@ -33,6 +35,8 @@ pub struct Options {
     /// When the browser has a private Wayland display, the viewer's size is set on that display's
     /// output, so the window really is that size. Otherwise the page's size is emulated.
     pub output: Option<std::sync::Arc<crate::display::Compositor>>,
+    /// Stream that display as video when the viewer can decode it.
+    pub video: bool,
 }
 
 struct Driver {
@@ -49,9 +53,22 @@ struct Driver {
     url: String,
     title: String,
     mirror: crate::mirror::Mirror,
+    /// Whether the current viewer gets video rather than JPEG frames.
+    video_on: bool,
+    encoder: Option<Encoder>,
+    /// Counts encoders, so output from a replaced one is dropped.
+    gen: u64,
+    /// Codecs still worth trying, best first. One that fails to start is dropped.
+    codecs: Vec<Codec>,
+    video_tx: mpsc::Sender<Out>,
 }
 
 pub async fn run(cdp: Cdp, mut events: mpsc::UnboundedReceiver<Event>, mut cmds: mpsc::Receiver<Cmd>, opts: Options) -> Result<()> {
+    let (video_tx, mut video_rx) = mpsc::channel(64);
+    let codecs = match &opts.output {
+        Some(c) if opts.video && video::available() => video::codecs(c),
+        _ => vec![],
+    };
     let mut d = Driver {
         cdp,
         opts,
@@ -64,6 +81,11 @@ pub async fn run(cdp: Cdp, mut events: mpsc::UnboundedReceiver<Event>, mut cmds:
         url: String::new(),
         title: String::new(),
         mirror: Default::default(),
+        video_on: false,
+        encoder: None,
+        gen: 0,
+        codecs,
+        video_tx,
     };
     d.start().await?;
     loop {
@@ -72,6 +94,7 @@ pub async fn run(cdp: Cdp, mut events: mpsc::UnboundedReceiver<Event>, mut cmds:
                 Some(ev) => if let Err(e) = d.on_event(ev).await { warn!("{e:#}") },
                 None => anyhow::bail!("the browser closed its DevTools connection"),
             },
+            Some(out) = video_rx.recv() => d.on_video(out).await,
             cmd = cmds.recv() => match cmd {
                 Some(cmd) => if let Err(e) = d.on_cmd(cmd).await { warn!("{e:#}") },
                 None => return Ok(()),
@@ -154,11 +177,15 @@ impl Driver {
     }
 
     /// (Re)start the screencast, which also makes the browser send a fresh frame.
+    /// With video on, the display is streamed instead and the screencast stays off.
     async fn restart_screencast(&mut self) -> Result<()> {
         let Some(s) = self.session().map(str::to_string) else { return Ok(()) };
         let v = self.view;
-        self.unacked = None;
+        self.ack_pending();
         let _ = self.cdp.call("Page.stopScreencast", json!({}), Some(&s)).await;
+        if self.video_on {
+            return Ok(());
+        }
         self.cdp
             .call(
                 "Page.startScreencast",
@@ -197,7 +224,7 @@ impl Driver {
                     self.cdp.fire("Page.screencastFrameAck", json!({ "sessionId": cast_id }), ev.session.as_deref());
                     return Ok(());
                 }
-                if self.client.is_none() {
+                if self.client.is_none() || self.video_on {
                     self.cdp.fire("Page.screencastFrameAck", json!({ "sessionId": cast_id }), ev.session.as_deref());
                     return Ok(());
                 }
@@ -284,6 +311,8 @@ impl Driver {
                     if let Some(s) = self.session().map(str::to_string) {
                         self.mirror.stop(&self.cdp, &s);
                     }
+                    self.encoder = None;
+                    self.video_on = false;
                 }
             }
             Cmd::Msg { id, msg } => {
@@ -307,18 +336,24 @@ impl Driver {
         let s = self.session().map(str::to_string);
         let s = s.as_deref();
         match msg {
-            ToHost::Hello { version, width, height, scale } => {
+            ToHost::Hello { version, width, height, scale, video } => {
                 if version != rb_proto::VERSION {
                     self.send(ToClient::Error { message: format!("Client version {version} does not match host version {}", rb_proto::VERSION) }).await;
                 }
                 self.view = clamp_view(width, height, scale);
+                self.video_on = video && !self.codecs.is_empty();
                 self.apply_view().await?;
-                self.restart_screencast().await?;
+                self.restart_stream().await?;
             }
             ToHost::Resize { width, height, scale } => {
                 self.view = clamp_view(width, height, scale);
                 self.apply_view().await?;
-                self.restart_screencast().await?;
+                self.restart_stream().await?;
+            }
+            ToHost::NeedKeyframe => {
+                if self.video_on {
+                    self.start_encoder();
+                }
             }
             ToHost::FrameAck { seq } => {
                 if self.unacked.map(|(s, _)| s == seq).unwrap_or(false) {
@@ -367,6 +402,76 @@ impl Driver {
             }
         }
         Ok(())
+    }
+}
+
+impl Driver {
+    /// Start sending the viewer a fresh picture: a new encoder for video, or a new screencast.
+    async fn restart_stream(&mut self) -> Result<()> {
+        self.restart_screencast().await?;
+        if self.video_on {
+            self.start_encoder();
+        } else {
+            self.encoder = None;
+        }
+        Ok(())
+    }
+
+    /// (Re)start the encoder. A new one begins with a key picture at the output's current size.
+    fn start_encoder(&mut self) {
+        self.encoder = None;
+        self.gen += 1;
+        let Some(out) = self.opts.output.clone() else { return };
+        while let Some(codec) = self.codecs.first().cloned() {
+            match Encoder::start(&out, &codec, self.gen, self.video_tx.clone()) {
+                Ok(e) => {
+                    self.encoder = Some(e);
+                    return;
+                }
+                Err(e) => {
+                    warn!("{e:#}");
+                    self.codecs.remove(0);
+                }
+            }
+        }
+    }
+
+    async fn on_video(&mut self, out: Out) {
+        match out {
+            Out::Picture { gen, au } if gen == self.gen && self.video_on => {
+                let Some((_, tx)) = &self.client else { return };
+                let (width, height) = (self.view.width, self.view.height);
+                let m = ToClient::Video { key: au.key, codec: au.codec, width, height, data: au.data };
+                match tx.try_send(m) {
+                    Ok(()) => {}
+                    // The link is behind. Pictures after a dropped one would not decode, so start
+                    // again from a key picture; restarting also paces this to the link.
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        debug!("viewer is behind; restarting video from a key picture");
+                        self.start_encoder();
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => self.client = None,
+                }
+            }
+            Out::Ended { gen, pictures } if gen == self.gen && self.video_on => {
+                if pictures == 0 && !self.codecs.is_empty() {
+                    // It never produced a picture: that codec does not work here.
+                    let failed = self.codecs.remove(0);
+                    warn!(?failed, "video encoder failed to start");
+                }
+                if self.codecs.is_empty() {
+                    warn!("no working video encoder; sending JPEG frames instead");
+                    self.video_on = false;
+                    self.encoder = None;
+                    if let Err(e) = self.restart_screencast().await {
+                        warn!("{e:#}");
+                    }
+                } else {
+                    self.start_encoder();
+                }
+            }
+            _ => {}
+        }
     }
 }
 

@@ -1,21 +1,22 @@
-//! Video of the private Wayland display: the compositor's output encoded as H.264,
-//! on the GPU (VAAPI) where there is one, otherwise in software (x264).
+//! Video of the private Wayland display: the compositor's output encoded as H.264.
 //!
-//! wf-recorder does the capture and encoding and writes a raw Annex-B stream to a pipe.
-//! [`AuSplitter`] cuts that stream into access units (one picture each) for the client.
-use std::os::fd::{AsRawFd, OwnedFd};
+//! The encoder runs on a thread of its own. It takes the compositor's latest frame each
+//! time there is a new one, so a slow encoder or link skips pictures rather than falling
+//! behind. This build encodes in software (OpenH264); [`AuSplitter`] cuts what it writes
+//! into access units (one picture each) for the client.
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
-use tokio::io::AsyncReadExt;
-use tokio::process::{Child, Command};
+use anyhow::{anyhow, Result};
+use openh264::encoder::{BitRate, EncoderConfig, FrameRate, IntraFramePeriod, RateControlMode, UsageType, VuiConfig};
+use openh264::formats::YUVSlices;
+use openh264::OpenH264API;
 use tokio::sync::mpsc;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
-use crate::display::{find_on_path, Compositor};
-use crate::proc;
+use crate::compositor::{Compositor, Frame, Frames};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Codec {
@@ -42,103 +43,142 @@ pub struct Au {
 }
 
 /// The codecs to try, best first.
-pub fn codecs(c: &Compositor) -> Vec<Codec> {
-    let mut v = vec![];
-    if let Some(node) = &c.gpu {
-        v.push(Codec::Vaapi(node.clone()));
-    }
-    v.push(Codec::Software);
-    v
+pub fn codecs(_c: &Compositor) -> Vec<Codec> {
+    vec![Codec::Software]
 }
 
 pub fn available() -> bool {
-    find_on_path("wf-recorder").is_some()
+    true
 }
 
 /// A running encoder. Dropping it stops it.
 pub struct Encoder {
-    child: Option<Child>,
+    stop: Arc<AtomicBool>,
+    frames: Arc<Frames>,
 }
 
 impl Drop for Encoder {
     fn drop(&mut self) {
-        if let Some(c) = self.child.take() {
-            proc::kill_now(c);
-        }
+        self.stop.store(true, Ordering::Relaxed);
+        self.frames.wake();
     }
 }
 
 impl Encoder {
     pub fn start(c: &Arc<Compositor>, codec: &Codec, gen: u64, out: mpsc::Sender<Out>) -> Result<Encoder> {
-        let wfr = find_on_path("wf-recorder").context("wf-recorder not found")?;
-        let mut cmd = Command::new(wfr);
-        cmd.env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("XDG_RUNTIME_DIR", &c.runtime_dir)
-            .env("WAYLAND_DISPLAY", &c.wayland_display)
-            .args(["-y", "-o", &c.output, "-m", "h264", "-f", "/dev/fd/3", "-b", "0"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        match codec {
-            Codec::Vaapi(node) => {
-                cmd.arg("-c").arg("h264_vaapi").arg("-d").arg(node).args(["-p", "g=600"]);
-            }
-            Codec::Software => {
-                // 4:2:0 so every browser can decode it; tuned for latency over size.
-                cmd.args(["-c", "libx264", "-x", "yuv420p", "-p", "preset=ultrafast", "-p", "tune=zerolatency", "-p", "g=600"]);
-            }
+        if *codec != Codec::Software {
+            return Err(anyhow!("{codec:?} encoding is not built in"));
         }
-        let (r, w) = std::io::pipe()?;
-        proc::own(&mut cmd);
-        proc::map_fds(&mut cmd, vec![(w.as_raw_fd(), 3)]);
-        let child = cmd.spawn().context("starting wf-recorder")?;
-        drop(w);
-        let pipe = tokio::net::unix::pipe::Receiver::from_owned_fd(OwnedFd::from(r))?;
-        info!(?codec, output = %c.output, "video encoder started");
-        tokio::spawn(read(pipe, gen, out));
-        Ok(Encoder { child: Some(child) })
+        let stop = Arc::new(AtomicBool::new(false));
+        let (frames, s) = (c.frames.clone(), stop.clone());
+        std::thread::Builder::new().name("encoder".into()).spawn(move || {
+            let mut pictures = 0;
+            if let Err(e) = encode(&frames, &s, gen, &out, &mut pictures) {
+                warn!("video encoder: {e:#}");
+            }
+            debug!(gen, pictures, "video encoder ended");
+            let _ = out.blocking_send(Out::Ended { gen, pictures });
+        })?;
+        info!(?codec, "video encoder started");
+        Ok(Encoder { stop, frames: c.frames.clone() })
     }
 }
 
-/// wf-recorder writes each encoded picture as soon as it is ready. A picture's last NAL unit
-/// only ends where the next one starts, so a pause in the stream also ends a picture.
-const IDLE: Duration = Duration::from_millis(4);
+/// Bits a second to aim for: enough for sharp text at desktop sizes.
+const BITRATE: u32 = 8_000_000;
 
-async fn read(mut pipe: tokio::net::unix::pipe::Receiver, gen: u64, out: mpsc::Sender<Out>) {
-    let mut s = AuSplitter::default();
-    let mut buf = vec![0u8; 1 << 16];
-    let mut pictures = 0u64;
-    loop {
-        let n = if s.pending() {
-            match tokio::time::timeout(IDLE, pipe.read(&mut buf)).await {
-                Ok(r) => r,
-                Err(_) => {
-                    for au in s.flush() {
-                        pictures += 1;
-                        if out.send(Out::Picture { gen, au }).await.is_err() {
-                            return;
-                        }
-                    }
-                    continue;
-                }
+fn config() -> EncoderConfig {
+    let threads = std::thread::available_parallelism().map(|n| n.get().min(4)).unwrap_or(1) as u16;
+    EncoderConfig::new()
+        .usage_type(UsageType::ScreenContentRealTime)
+        .rate_control_mode(RateControlMode::Bitrate)
+        .bitrate(BitRate::from_bps(BITRATE))
+        .max_frame_rate(FrameRate::from_hz(60.0))
+        .skip_frames(false)
+        .intra_frame_period(IntraFramePeriod::from_num_frames(600))
+        .num_threads(threads)
+        .vui(VuiConfig::bt709())
+}
+
+fn encode(frames: &Frames, stop: &AtomicBool, gen: u64, out: &mpsc::Sender<Out>, pictures: &mut u64) -> Result<()> {
+    let mut seq = 0;
+    // A new encoder starts with a key picture, so one is made for each picture size.
+    let mut enc: Option<(openh264::encoder::Encoder, usize, usize)> = None;
+    let mut yuv = I420::default();
+    let mut split = AuSplitter::default();
+    let mut bits = vec![];
+    while !stop.load(Ordering::Relaxed) {
+        let Some(f) = frames.newer_than(seq, Duration::from_millis(250)) else {
+            if frames.closed() {
+                break;
             }
-        } else {
-            pipe.read(&mut buf).await
+            continue;
         };
-        let n = match n {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
-        };
-        for au in s.push(&buf[..n]) {
-            pictures += 1;
-            if out.send(Out::Picture { gen, au }).await.is_err() {
-                return;
+        seq = f.seq;
+        let (w, h) = (f.width as usize & !1, f.height as usize & !1);
+        if w < 16 || h < 16 {
+            continue;
+        }
+        if enc.as_ref().map(|(_, ew, eh)| (*ew, *eh) != (w, h)).unwrap_or(true) {
+            let e = openh264::encoder::Encoder::with_api_config(OpenH264API::from_source(), config()).map_err(|e| anyhow!("OpenH264: {e}"))?;
+            enc = Some((e, w, h));
+        }
+        let (e, _, _) = enc.as_mut().unwrap();
+        yuv.read(&f, w, h);
+        let src = YUVSlices::new((&yuv.y, &yuv.u, &yuv.v), (w, h), (w, w / 2, w / 2));
+        let bs = e.encode(&src).map_err(|e| anyhow!("OpenH264: {e}"))?;
+        bits.clear();
+        bs.write_vec(&mut bits);
+        if bits.is_empty() {
+            continue;
+        }
+        let mut aus = split.push(&bits);
+        aus.extend(split.flush());
+        for au in aus {
+            *pictures += 1;
+            if out.blocking_send(Out::Picture { gen, au }).is_err() {
+                return Ok(());
             }
         }
     }
-    debug!(gen, pictures, "video encoder ended");
-    let _ = out.send(Out::Ended { gen, pictures }).await;
+    Ok(())
+}
+
+/// A picture in the planar 4:2:0 YUV the encoder takes, with BT.709 limited-range colours.
+#[derive(Default)]
+struct I420 {
+    y: Vec<u8>,
+    u: Vec<u8>,
+    v: Vec<u8>,
+}
+
+impl I420 {
+    /// Convert the top-left `w`×`h` pixels (both even) of a BGRA frame.
+    fn read(&mut self, f: &Frame, w: usize, h: usize) {
+        let stride = f.width as usize * 4;
+        self.y.resize(w * h, 0);
+        self.u.resize(w * h / 4, 0);
+        self.v.resize(w * h / 4, 0);
+        let px = |x: usize, y: usize| {
+            let i = y * stride + x * 4;
+            (f.bgra[i + 2] as i32, f.bgra[i + 1] as i32, f.bgra[i] as i32)
+        };
+        // Fixed-point BT.709: Y = 16 + (47R + 157G + 16B) / 256, and so on.
+        for y in (0..h).step_by(2) {
+            for x in (0..w).step_by(2) {
+                let (mut rs, mut gs, mut bs) = (0, 0, 0);
+                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    let (r, g, b) = px(x + dx, y + dy);
+                    self.y[(y + dy) * w + x + dx] = ((47 * r + 157 * g + 16 * b + 128) >> 8) as u8 + 16;
+                    (rs, gs, bs) = (rs + r, gs + g, bs + b);
+                }
+                let (r, g, b) = (rs / 4, gs / 4, bs / 4);
+                let c = (y / 2) * (w / 2) + x / 2;
+                self.u[c] = (((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128) as u8;
+                self.v[c] = (((112 * r - 102 * g - 10 * b + 128) >> 8) + 128) as u8;
+            }
+        }
+    }
 }
 
 /// Cuts an H.264 Annex-B byte stream into access units.
@@ -232,6 +272,19 @@ impl AuSplitter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colours_convert_to_limited_range() {
+        let mut bgra = vec![];
+        for (b, g, r) in [(255u8, 255u8, 255u8), (0, 0, 0)] {
+            bgra.extend([b, g, r, 255].repeat(2));
+        }
+        let f = Frame { seq: 1, width: 2, height: 2, bgra: Arc::new(bgra) };
+        let mut yuv = I420::default();
+        yuv.read(&f, 2, 2);
+        assert_eq!(yuv.y, [235, 235, 16, 16]);
+        assert_eq!((yuv.u[0], yuv.v[0]), (128, 128));
+    }
 
     fn nal(kind: u8, first_slice: bool) -> Vec<u8> {
         let mut v = vec![0, 0, 0, 1, kind, if first_slice { 0x88 } else { 0x08 }, 0x11, 0x22];

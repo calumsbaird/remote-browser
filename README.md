@@ -8,7 +8,7 @@ Your own browser, running on your own machine, that you can open from any device
 
 remote-browser runs a normal browser on a Linux machine you control. You use it from a plain web page on any device: phone, laptop or someone else's computer. Sites run on your machine, not on the device in your hand, so you log in once and your credentials stay in one place.
 
-- **Runs on your Linux box.** The browser gets a display of its own (a private Wayland compositor on the GPU, or Xvfb), so it works the same under X, Wayland or on a headless server, and stays off your desktop.
+- **Runs on your Linux box.** The browser gets a display of its own (a private Wayland compositor built into the host, or Xvfb), so it works the same under X, Wayland or on a headless server, and stays off your desktop.
 - **Used from a web page.** Nothing to install on the device you browse from.
 - **Pixels and the page, mixed.** The whole window is streamed as the baseline, and the page itself is mirrored where that is faster and safe, so text stays sharp and canvas and video still work.
 - **Peer to peer.** A session starts straight away through a connection manager on your own domain, then moves to the fastest path the network allows (same LAN, direct, hole punched, or relayed) without a pause. Every byte is encrypted end to end, so relays see only ciphertext.
@@ -19,16 +19,16 @@ Networking comes from [HP2P (Happy 2P Eyeballs)](https://github.com/calumsbaird/
 
 ## Try it
 
-Needs Rust, and sway (with wf-recorder for video) or Xvfb so the browser gets a display of its own:
+Building needs Rust, a C compiler, and the xkbcommon and pixman headers (`libxkbcommon-dev libpixman-1-dev` on Debian and Ubuntu). Running needs nothing else: the host has its own Wayland compositor and H.264 encoder built in, so the browser gets a display of its own.
 
 | `--display` | What it uses |
 | --- | --- |
-| `auto` (default) | The first that works of: `wayland` on a GPU, `xvfb`, `wayland` in software, `headless`. |
-| `wayland` | A private headless sway, on the GPU when `/dev/dri` has a render node. The browser window fills its output, and the output is resized to match your screen. |
-| `xvfb` | A private Xvfb display. |
+| `auto` (default) | The first that works of: `wayland`, `xvfb`, `headless`. |
+| `wayland` | The host's built-in headless Wayland compositor ([Smithay](https://github.com/Smithay/smithay)). The browser window fills its one output, and the output is resized to match your screen. |
+| `xvfb` | A private Xvfb display, if Xvfb is installed. |
 | `headless` | Chrome's own headless mode. Some sites treat it differently. |
 
-With `wf-recorder` installed, a Wayland display is streamed as H.264 video, encoded on the GPU (VAAPI) where it can be and in software otherwise, and decoded in the viewer with WebCodecs. Otherwise, or where the viewer cannot decode it (WebCodecs needs https or localhost), the page is sent as JPEG frames.
+On the Wayland display the page is streamed as H.264 video, encoded in the host with [OpenH264](https://github.com/cisco/openh264) and decoded in the viewer with WebCodecs. On Xvfb, or where the viewer cannot decode it (WebCodecs needs https or localhost), the page is sent as JPEG frames.
 
 The browser is the Chrome or Chromium installed on the machine. Where there is none, the host downloads Chrome for Testing into `~/.cache/remote-browser` on first run, as Puppeteer and Playwright do (`--no-download` turns that off).
 

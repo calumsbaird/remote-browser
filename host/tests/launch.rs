@@ -89,10 +89,6 @@ async fn xvfb() {
 
 #[tokio::test]
 async fn wayland() {
-    if find_on_path("sway").is_none() {
-        eprintln!("skipped: no sway");
-        return;
-    }
     let i = run(Mode::Wayland).await;
     assert!(has(&i, "--ozone-platform=wayland"));
     assert_eq!(i["session"], "wayland");

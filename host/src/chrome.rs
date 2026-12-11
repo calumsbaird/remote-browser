@@ -1,0 +1,157 @@
+//! Finding Chrome: the one installed on this machine, or a copy downloaded on first use,
+//! as Puppeteer and Playwright do. The copy is Chrome for Testing, kept in the cache folder.
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use serde::Deserialize;
+use tracing::info;
+
+use crate::display::find_on_path;
+
+/// Where Google lists the current Chrome for Testing builds.
+pub const INDEX: &str = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
+
+const NAMES: &[&str] = &["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "brave-browser"];
+const PATHS: &[&str] = &["/opt/google/chrome/chrome", "/usr/lib/chromium/chromium", "/usr/lib/chromium-browser/chromium-browser"];
+
+/// The Chrome installed on this machine, if any.
+pub fn installed() -> Option<PathBuf> {
+    NAMES.iter().find_map(|n| find_on_path(n)).or_else(|| PATHS.iter().map(PathBuf::from).find(|p| p.is_file()))
+}
+
+/// The folder downloaded copies go in.
+pub fn cache_dir() -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| ".".into());
+    std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".cache")).join("remote-browser/chrome")
+}
+
+/// The newest copy already downloaded into `cache`.
+pub fn cached(cache: &Path) -> Option<PathBuf> {
+    let mut versions: Vec<(Vec<u32>, PathBuf)> = std::fs::read_dir(cache)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let v: Vec<u32> = name.split('.').map(|p| p.parse().ok()).collect::<Option<_>>()?;
+            let bin = e.path().join("chrome-linux64/chrome");
+            bin.is_file().then_some((v, bin))
+        })
+        .collect();
+    versions.sort();
+    versions.pop().map(|(_, p)| p)
+}
+
+/// The browser to run: the installed one, else a downloaded copy, downloading it if needed.
+pub async fn find_or_download(download: bool) -> Result<PathBuf> {
+    if let Some(p) = installed() {
+        return Ok(p);
+    }
+    let cache = cache_dir();
+    if let Some(p) = cached(&cache) {
+        info!(chrome = %p.display(), "using the Chrome downloaded earlier");
+        return Ok(p);
+    }
+    if !download {
+        bail!("no Chrome or Chromium found; install one, or pass --browser PATH");
+    }
+    info!("no Chrome or Chromium installed; downloading Chrome for Testing into {}", cache.display());
+    tokio::task::spawn_blocking(move || download_into(INDEX, &cache)).await?
+}
+
+#[derive(Deserialize)]
+struct Index {
+    channels: Channels,
+}
+#[derive(Deserialize)]
+struct Channels {
+    #[serde(rename = "Stable")]
+    stable: Channel,
+}
+#[derive(Deserialize)]
+struct Channel {
+    version: String,
+    downloads: Downloads,
+}
+#[derive(Deserialize)]
+struct Downloads {
+    chrome: Vec<Download>,
+}
+#[derive(Deserialize)]
+struct Download {
+    platform: String,
+    url: String,
+}
+
+/// Download the current stable Chrome for Testing listed at `index` into `cache`/VERSION.
+pub fn download_into(index: &str, cache: &Path) -> Result<PathBuf> {
+    if std::env::consts::ARCH != "x86_64" {
+        bail!("Chrome for Testing has Linux builds for x86-64 only; install Chromium from your distribution");
+    }
+    let idx: Index = ureq::get(index).call().context("fetching the Chrome for Testing index")?.into_json()?;
+    let ch = idx.channels.stable;
+    if ch.version.is_empty() || !ch.version.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        bail!("unexpected Chrome version {:?}", ch.version);
+    }
+    let url = &ch.downloads.chrome.iter().find(|d| d.platform == "linux64").context("no linux64 build listed")?.url;
+    info!(version = %ch.version, "downloading Chrome");
+    let mut zip = vec![];
+    ureq::get(url).call().with_context(|| format!("downloading {url}"))?.into_reader().take(1 << 30).read_to_end(&mut zip)?;
+
+    // Unpack next to the final place, then move it in, so a half-done download is never used.
+    std::fs::create_dir_all(cache)?;
+    let tmp = cache.join(format!(".{}.partial-{}", ch.version, std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    unzip(&zip, &tmp).context("unpacking Chrome")?;
+    let dest = cache.join(&ch.version);
+    let _ = std::fs::remove_dir_all(&dest);
+    std::fs::rename(&tmp, &dest)?;
+    let bin = dest.join("chrome-linux64/chrome");
+    if !bin.is_file() {
+        bail!("the download has no chrome-linux64/chrome");
+    }
+    info!(chrome = %bin.display(), "Chrome downloaded");
+    Ok(bin)
+}
+
+fn unzip(data: &[u8], into: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(data))?;
+    for i in 0..z.len() {
+        let mut f = z.by_index(i)?;
+        // enclosed_name refuses absolute paths and "..", so nothing lands outside `into`.
+        let Some(rel) = f.enclosed_name() else { bail!("unsafe path in the download: {}", f.name()) };
+        let out = into.join(rel);
+        if f.is_dir() {
+            std::fs::create_dir_all(&out)?;
+            continue;
+        }
+        if let Some(p) = out.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        let mut w = std::fs::File::create(&out)?;
+        std::io::copy(&mut f, &mut w)?;
+        if let Some(mode) = f.unix_mode() {
+            std::fs::set_permissions(&out, std::fs::Permissions::from_mode(mode & 0o755))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newest_cached_copy() {
+        let dir = std::env::temp_dir().join(format!("rb-cache-{}", std::process::id()));
+        for v in ["9.0.1.2", "120.0.6099.109", "121.0.1.1", "not-a-version"] {
+            let d = dir.join(v).join("chrome-linux64");
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("chrome"), "").unwrap();
+        }
+        std::fs::create_dir_all(dir.join("200.0.0.0")).unwrap(); // no binary: a half-done one
+        assert_eq!(cached(&dir).unwrap(), dir.join("121.0.1.1/chrome-linux64/chrome"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

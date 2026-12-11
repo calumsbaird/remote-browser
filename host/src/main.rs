@@ -12,7 +12,9 @@ USAGE: rb-host [OPTIONS]
 
 OPTIONS:
   --listen ADDR      Address to serve on [default: 127.0.0.1:8080]
-  --browser PATH     Chrome or Chromium to run [default: first found on PATH]
+  --browser PATH     Chrome or Chromium to run [default: the one installed, else
+                     Chrome for Testing, downloaded into ~/.cache/remote-browser]
+  --no-download      Never download Chrome; fail if none is installed
   --profile DIR      Browser profile folder [default: ~/.local/share/remote-browser/profile]
   --display MODE     Where the browser draws: auto, wayland, xvfb or headless [default: auto]
                      auto picks a private Wayland display on the GPU, then Xvfb,
@@ -45,6 +47,7 @@ struct Args {
     client: PathBuf,
     quality: u8,
     video: bool,
+    download: bool,
     token: Option<String>,
 }
 
@@ -60,6 +63,7 @@ fn parse() -> Result<Args> {
         client: PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../client/web")),
         quality: 70,
         video: true,
+        download: true,
         token: None,
     };
     let mut it = std::env::args().skip(1);
@@ -76,6 +80,7 @@ fn parse() -> Result<Args> {
             "--quality" => a.quality = val()?.parse::<u8>().context("--quality")?.clamp(1, 100),
             "--token" => a.token = Some(val()?),
             "--no-video" => a.video = false,
+            "--no-download" => a.download = false,
             "-h" | "--help" => {
                 print!("{HELP}");
                 std::process::exit(0);
@@ -127,6 +132,7 @@ async fn main() -> Result<()> {
                 browser: args.browser.clone(),
                 profile: args.profile.clone(),
                 display: args.display,
+                download: args.download,
                 width: 1280,
                 height: 800,
             })

@@ -12,13 +12,15 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use crate::cdp::{Cdp, Event};
-use crate::display::{self, Compositor, Display, Mode};
+use crate::display::{Compositor, Display, Mode};
 use crate::proc;
 
 pub struct Launch {
     pub browser: Option<PathBuf>,
     pub profile: PathBuf,
     pub display: Mode,
+    /// Download Chrome for Testing when no browser is installed.
+    pub download: bool,
     pub width: u32,
     pub height: u32,
 }
@@ -47,12 +49,6 @@ impl Drop for Running {
     }
 }
 
-const CANDIDATES: &[&str] = &["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "brave-browser"];
-
-pub fn find_browser() -> Option<PathBuf> {
-    CANDIDATES.iter().find_map(|n| display::find_on_path(n))
-}
-
 /// The flags for a browser that sites should see as an ordinary one.
 pub fn browser_args(profile: &Path, width: u32, height: u32) -> Vec<String> {
     vec![
@@ -70,7 +66,7 @@ pub fn browser_args(profile: &Path, width: u32, height: u32) -> Vec<String> {
 pub async fn launch(l: &Launch) -> Result<(Running, Cdp, mpsc::UnboundedReceiver<Event>)> {
     let browser = match &l.browser {
         Some(b) => b.clone(),
-        None => find_browser().context("no Chrome or Chromium found on PATH; pass --browser PATH")?,
+        None => crate::chrome::find_or_download(l.download).await?,
     };
     std::fs::create_dir_all(&l.profile).with_context(|| format!("creating profile folder {}", l.profile.display()))?;
     clear_stale_lock(&l.profile)?;

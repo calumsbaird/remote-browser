@@ -1,0 +1,10 @@
+{
+  // Serves the web client as a static site on Cloudflare Workers.
+  // Build first: ../scripts/build-client.sh. Deploy: npx wrangler deploy -c site/wrangler.jsonc
+  // Add your own domain with a route, e.g. "routes": [{ "pattern": "browser.example.com", "custom_domain": true }]
+  "name": "remote-browser-site",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "../client/web"
+  }
+}

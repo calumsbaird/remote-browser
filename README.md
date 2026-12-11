@@ -30,6 +30,10 @@ cargo run --release -p rb-host     # prints http://127.0.0.1:8080/#t=<token>
 
 Open the printed address. It serves on 127.0.0.1 only; the token in the address is needed to connect. `rb-host --help` lists the options.
 
+The page is full screen. The round button, which you can drag anywhere, opens a panel with the address bar, connection status, settings and docs.
+
+`site/` deploys the same client as a static site on Cloudflare. Until pairing exists it only shows the docs, since there is no host behind it.
+
 ## Intent
 
 See [INTENT.md](INTENT.md).

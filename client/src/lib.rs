@@ -23,12 +23,26 @@ struct App {
     keys: HtmlInputElement,
     url: HtmlInputElement,
     status: HtmlElement,
+    handle: HtmlElement,
+    panel: HtmlElement,
     link: RefCell<Option<Rc<WsTransport>>>,
     /// Page size (CSS px) of the last frame, for mapping pointer positions.
     frame_size: Cell<(f64, f64)>,
-    is_mac: bool,
+    /// Whether Command acts as Ctrl on the host. Defaults to on for Macs; a setting in the panel.
+    cmd_is_ctrl: Cell<bool>,
     resize_timer: Cell<Option<i32>>,
     touch: Cell<Option<Touch>>,
+    drag: Cell<Option<Drag>>,
+}
+
+#[derive(Clone, Copy)]
+struct Drag {
+    start_x: f64,
+    start_y: f64,
+    /// Pointer offset inside the button.
+    off_x: f64,
+    off_y: f64,
+    moved: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -53,7 +67,8 @@ fn listen<E: JsCast + 'static>(target: &EventTarget, name: &str, passive: bool, 
     cb.forget();
 }
 
-/// Start the client. Expects #screen (canvas), #keys (input), #url (input), #status, and #back, #forward, #reload, #kbd buttons.
+/// Start the client. Expects #screen (canvas), #keys and #url (inputs), #status, #how, #handle, #panel,
+/// #cmd-ctrl (checkbox) and #back, #forward, #reload, #kbd, #reset-handle buttons.
 #[wasm_bindgen]
 pub fn start() -> Result<(), JsValue> {
     console_error_panic_hook::set_once();
@@ -66,15 +81,18 @@ pub fn start() -> Result<(), JsValue> {
         keys: el(&doc, "keys")?,
         url: el(&doc, "url")?,
         status: el(&doc, "status")?,
+        handle: el(&doc, "handle")?,
+        panel: el(&doc, "panel")?,
         win: win.clone(),
         doc: doc.clone(),
         canvas,
         ctx,
         link: RefCell::new(None),
         frame_size: Cell::new((1.0, 1.0)),
-        is_mac,
+        cmd_is_ctrl: Cell::new(is_mac),
         resize_timer: Cell::new(None),
         touch: Cell::new(None),
+        drag: Cell::new(None),
     });
 
     let loc = win.location();
@@ -82,13 +100,24 @@ pub fn start() -> Result<(), JsValue> {
     let scheme = if loc.protocol()? == "https:" { "wss" } else { "ws" };
     let ws_url = format!("{scheme}://{}/ws?t={}", loc.host()?, js_sys::encode_uri_component(&token));
 
-    let a = app.clone();
-    let b = app.clone();
-    let link = WsTransport::connect(ws_url, move |m| a.clone().on_message(m), move |s| b.on_link(s));
-    *app.link.borrow_mut() = Some(link);
-
     app.clone().wire_input();
     app.clone().wire_toolbar()?;
+    app.clone().wire_handle()?;
+
+    if token.is_empty() {
+        // Opened without a host behind it (the public site): there is nothing to connect to
+        // until pairing exists, so say so and show the docs.
+        app.set_status("Not connected");
+        app.handle.set_attribute("data-link", "none")?;
+        app.set_panel(true);
+    } else {
+        let how: HtmlElement = el(&doc, "how")?;
+        how.style().set_property("display", "none")?;
+        let a = app.clone();
+        let b = app.clone();
+        let link = WsTransport::connect(ws_url, move |m| a.clone().on_message(m), move |s| b.on_link(s));
+        *app.link.borrow_mut() = Some(link);
+    }
     let a = app.clone();
     listen::<web_sys::Event>(&win, "resize", true, move |_| a.clone().schedule_resize());
     app.fit_canvas();
@@ -135,11 +164,16 @@ impl App {
     }
 
     fn on_link(&self, s: LinkState) {
+        let _ = self.handle.set_attribute("data-link", match s {
+            LinkState::Connecting => "connecting",
+            LinkState::Open => "open",
+            LinkState::Closed => "closed",
+        });
         match s {
-            LinkState::Connecting => self.set_status("Connecting…"),
-            LinkState::Closed => self.set_status("Disconnected, retrying…"),
+            LinkState::Connecting => self.set_status("Connecting to your host…"),
+            LinkState::Closed => self.set_status("Lost the host, retrying…"),
             LinkState::Open => {
-                self.set_status("");
+                self.set_status("Connected to your host");
                 let (width, height, scale) = self.view();
                 self.send(ToHost::Hello { version: rb_proto::VERSION, width, height, scale });
             }
@@ -196,7 +230,7 @@ impl App {
     fn mods(&self, alt: bool, ctrl: bool, meta: bool, shift: bool) -> u8 {
         use rb_proto::mods::*;
         let m = (alt as u8 * ALT) | (ctrl as u8 * CTRL) | (meta as u8 * META) | (shift as u8 * SHIFT);
-        rb_proto::host_mods(m, self.is_mac)
+        rb_proto::host_mods(m, self.cmd_is_ctrl.get())
     }
 
     fn mouse(&self, kind: MouseKind, e: &MouseEvent, dx: f64, dy: f64) {
@@ -235,6 +269,11 @@ impl App {
         let a = self.clone();
         listen::<PointerEvent>(c, "pointerdown", false, move |e| {
             e.prevent_default();
+            if a.panel_open() {
+                // A tap on the page closes the panel rather than clicking through it.
+                a.set_panel(false);
+                return;
+            }
             if e.pointer_type() == "touch" {
                 let (x, y) = (e.client_x() as f64, e.client_y() as f64);
                 a.touch.set(Some(Touch { x, y, last_x: x, last_y: y, scrolling: false }));
@@ -356,6 +395,122 @@ impl App {
         let kbd: HtmlElement = el(&self.doc, "kbd")?;
         listen::<MouseEvent>(kbd.as_ref(), "click", false, move |_| {
             let _ = a.keys.focus();
+        });
+        Ok(())
+    }
+
+    fn panel_open(&self) -> bool {
+        self.panel.class_list().contains("open")
+    }
+
+    fn set_panel(&self, open: bool) {
+        let _ = self.panel.class_list().toggle_with_force("open", open);
+        let _ = self.handle.set_attribute("aria-expanded", if open { "true" } else { "false" });
+        if !open {
+            let _ = self.keys.focus();
+        }
+    }
+
+    fn storage(&self) -> Option<web_sys::Storage> {
+        self.win.local_storage().ok().flatten()
+    }
+
+    /// Put the button at (x, y), kept inside the window.
+    fn place_handle(&self, x: f64, y: f64) {
+        let w = self.win.inner_width().ok().and_then(|v| v.as_f64()).unwrap_or(800.0);
+        let h = self.win.inner_height().ok().and_then(|v| v.as_f64()).unwrap_or(600.0);
+        let size = self.handle.offset_width().max(44) as f64;
+        let x = x.clamp(4.0, (w - size - 4.0).max(4.0));
+        let y = y.clamp(4.0, (h - size - 4.0).max(4.0));
+        let st = self.handle.style();
+        let _ = st.set_property("left", &format!("{x}px"));
+        let _ = st.set_property("top", &format!("{y}px"));
+        let _ = st.set_property("right", "auto");
+        let _ = st.set_property("bottom", "auto");
+    }
+
+    fn restore_handle(&self) {
+        let saved = self.storage().and_then(|s| s.get_item("rb.handle").ok().flatten());
+        if let Some((x, y)) = saved.as_deref().and_then(|v| v.split_once(',')) {
+            if let (Ok(x), Ok(y)) = (x.parse(), y.parse()) {
+                self.place_handle(x, y);
+            }
+        }
+    }
+
+    /// The options button: drag it anywhere, tap it to open or close the panel.
+    fn wire_handle(self: Rc<Self>) -> Result<(), JsValue> {
+        self.restore_handle();
+        let h: &EventTarget = self.handle.as_ref();
+        let a = self.clone();
+        listen::<PointerEvent>(h, "pointerdown", false, move |e| {
+            e.prevent_default();
+            let r = a.handle.get_bounding_client_rect();
+            let (x, y) = (e.client_x() as f64, e.client_y() as f64);
+            a.drag.set(Some(Drag { start_x: x, start_y: y, off_x: x - r.left(), off_y: y - r.top(), moved: false }));
+            let _ = a.handle.set_pointer_capture(e.pointer_id());
+        });
+        let a = self.clone();
+        listen::<PointerEvent>(h, "pointermove", false, move |e| {
+            let Some(mut d) = a.drag.get() else { return };
+            let (x, y) = (e.client_x() as f64, e.client_y() as f64);
+            if !d.moved && ((x - d.start_x).abs() > 5.0 || (y - d.start_y).abs() > 5.0) {
+                d.moved = true;
+            }
+            if d.moved {
+                a.place_handle(x - d.off_x, y - d.off_y);
+            }
+            a.drag.set(Some(d));
+        });
+        let a = self.clone();
+        listen::<PointerEvent>(h, "pointerup", false, move |_| {
+            let Some(d) = a.drag.take() else { return };
+            if d.moved {
+                let r = a.handle.get_bounding_client_rect();
+                if let Some(s) = a.storage() {
+                    let _ = s.set_item("rb.handle", &format!("{},{}", r.left().round(), r.top().round()));
+                }
+            } else {
+                a.set_panel(!a.panel_open());
+            }
+        });
+        let a = self.clone();
+        listen::<PointerEvent>(h, "pointercancel", false, move |_| a.drag.set(None));
+        // Keyboard users: Enter or Space on the focused button.
+        let a = self.clone();
+        listen::<KeyboardEvent>(h, "keydown", false, move |e| {
+            if e.key() == "Enter" || e.key() == " " {
+                e.prevent_default();
+                a.set_panel(!a.panel_open());
+            }
+        });
+        let a = self.clone();
+        listen::<web_sys::Event>(&self.win, "resize", true, move |_| a.restore_handle());
+
+        let reset: HtmlElement = el(&self.doc, "reset-handle")?;
+        let a = self.clone();
+        listen::<MouseEvent>(reset.as_ref(), "click", false, move |_| {
+            if let Some(s) = a.storage() {
+                let _ = s.remove_item("rb.handle");
+            }
+            let st = a.handle.style();
+            for p in ["left", "top", "right", "bottom"] {
+                let _ = st.remove_property(p);
+            }
+        });
+
+        let cmd: HtmlInputElement = el(&self.doc, "cmd-ctrl")?;
+        if let Some(v) = self.storage().and_then(|s| s.get_item("rb.cmdctrl").ok().flatten()) {
+            self.cmd_is_ctrl.set(v == "1");
+        }
+        cmd.set_checked(self.cmd_is_ctrl.get());
+        let a = self.clone();
+        let c = cmd.clone();
+        listen::<web_sys::Event>(cmd.as_ref(), "change", false, move |_| {
+            a.cmd_is_ctrl.set(c.checked());
+            if let Some(s) = a.storage() {
+                let _ = s.set_item("rb.cmdctrl", if c.checked() { "1" } else { "0" });
+            }
         });
         Ok(())
     }

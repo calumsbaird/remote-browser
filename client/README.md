@@ -9,7 +9,8 @@ Now:
 - Draws the host's frames on a canvas and acks each one once drawn.
 - Sends mouse, wheel, keyboard and paste. Command on a Mac acts as Ctrl on the host.
 - On touch screens, tap to click and drag to scroll; the keyboard button opens the phone's keyboard.
-- Address bar, back, forward and reload. Reconnects on its own.
+- Fills the page. A round button you can drag anywhere opens a side panel with the address bar, back, forward, reload, connection status, settings and docs.
+- Reconnects on its own. Opened without a host token (as on the public site), it shows the docs and says it is not connected.
 
 The connection sits behind a small `Transport` trait (`src/transport.rs`): a local WebSocket now, HP2P next.
 

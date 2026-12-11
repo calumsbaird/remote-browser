@@ -17,8 +17,7 @@ OPTIONS:
   --no-download      Never download Chrome; fail if none is installed
   --profile DIR      Browser profile folder [default: ~/.local/share/remote-browser/profile]
   --display MODE     Where the browser draws: auto, wayland, xvfb or headless [default: auto]
-                     auto picks a private Wayland display on the GPU, then Xvfb,
-                     then Wayland in software, then headless
+                     auto picks the built-in Wayland display, then Xvfb, then headless
   --headless         Same as --display headless
   --cdp URL          Use a browser that is already running (its ws://... DevTools URL)
   --client DIR       Web client folder [default: the client/web folder next to the host]
@@ -27,11 +26,11 @@ OPTIONS:
   --token TOKEN      Access token for viewers [default: random]
   -h, --help         Show this help
 
-NEEDS:
-  sway for a Wayland display (with a GPU under /dev/dri for hardware rendering),
-  or Xvfb for an X display. Either keeps the browser off your desktop.
-  wf-recorder to stream the Wayland display as H.264 video (VAAPI on a GPU,
-  otherwise x264). Without it, or on Xvfb, the page is sent as JPEG frames.
+DISPLAY:
+  The host has its own Wayland compositor and H.264 encoder built in, so the browser
+  gets a private display off your desktop and the page streams as video with nothing
+  else installed. Xvfb is the fallback; on it, or with --no-video, the page is sent
+  as JPEG frames.
 
 ENVIRONMENT:
   RB_NO_SANDBOX=1    Pass --no-sandbox to the browser (only where the sandbox cannot run)

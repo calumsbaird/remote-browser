@@ -1,0 +1,11 @@
+{
+  // Config for the `deploy` branch, which CI fills with the built site on every merge to main.
+  // Cloudflare's Git integration (Workers Builds) watches that branch and runs `npx wrangler deploy`,
+  // so it never has to compile Rust. See site/deploy/README.md.
+  "name": "remote-browser-site",
+  "compatibility_date": "2026-12-01",
+  "routes": [{ "pattern": "browser.csbaird.com", "custom_domain": true }],
+  "assets": {
+    "directory": "./public"
+  }
+}

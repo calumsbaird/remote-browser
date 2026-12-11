@@ -2,7 +2,7 @@
 
 Your own browser, running on your own machine, that you can open from any device and that feels local.
 
-> **Status: early.** Nothing here runs yet. This repo is the layout for the work to come.
+> **Status: early.** A first version runs on one machine over a local port: the host streams a Chrome tab to a web page and takes mouse, keyboard, touch and paste. Peer to peer networking, pairing and window streaming come next.
 
 ## What it is
 
@@ -17,6 +17,19 @@ remote-browser runs a normal browser on a Linux machine you control. You use it 
 
 Networking comes from [HP2P (Happy 2P Eyeballs)](https://github.com/calumsbaird/h2p), a separate library that other projects can use on their own.
 
+## Try it
+
+Needs Rust, Chrome or Chromium, and ideally Xvfb (so the browser gets a display of its own).
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.100
+./scripts/build-client.sh          # web client: Rust compiled to WebAssembly
+cargo run --release -p rb-host     # prints http://127.0.0.1:8080/#t=<token>
+```
+
+Open the printed address. It serves on 127.0.0.1 only; the token in the address is needed to connect. `rb-host --help` lists the options.
+
 ## Intent
 
 See [INTENT.md](INTENT.md).
@@ -25,8 +38,9 @@ See [INTENT.md](INTENT.md).
 
 | Folder | What goes there |
 | --- | --- |
+| [`proto/`](proto/) | The messages between host and client, shared Rust code used by both. |
 | [`host/`](host/) | The binary that runs on your machine: starts the browser, captures and encodes the window, mirrors the page, and accepts input. |
-| [`client/`](client/) | The web client: shows the stream and mirrored page, sends input, and handles pairing. |
+| [`client/`](client/) | The web client, in Rust compiled to WebAssembly with a one-line JavaScript loader: shows the stream, sends input, and handles pairing. |
 | [`worker/`](worker/) | A self-hostable connection manager and relay you deploy on your own domain (Cloudflare Worker by default). |
 
 ## Licence

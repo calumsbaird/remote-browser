@@ -22,6 +22,12 @@ Your own browser, running on your own machine, that you can open from any device
 - Each instance gets its own display, so X, Wayland or headless doesn't matter.
 - Must work well without a GPU.
 
+## Project split
+
+- **HP2P:** libraries (Rust, and WebAssembly for browsers) plus a Worker template, and its own standalone, rate-limited service.
+- **remote-browser:** imports the HP2P libraries and deploys its own Worker.
+- **remote-browser-internal:** private site and telemetry dashboard.
+
 ## Open questions
 
 - Will a normal browser on the host's own network avoid bot checks?

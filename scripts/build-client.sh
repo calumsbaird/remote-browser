@@ -1,0 +1,8 @@
+#!/bin/sh
+# Build the web client (Rust to WebAssembly) into client/web/pkg.
+# Needs: rustup target add wasm32-unknown-unknown; cargo install wasm-bindgen-cli --version 0.2.100
+set -eu
+cd "$(dirname "$0")/.."
+cargo build -p rb-client --target wasm32-unknown-unknown --release
+wasm-bindgen --target web --no-typescript --out-dir client/web/pkg target/wasm32-unknown-unknown/release/rb_client.wasm
+echo "Built client/web/pkg"

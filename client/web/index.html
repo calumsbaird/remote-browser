@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>remote-browser</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #1e1e1e; color: #ddd; font: 14px system-ui, sans-serif; overflow: hidden; }
+  body { display: flex; flex-direction: column; }
+  #bar { display: flex; gap: 6px; padding: 6px; align-items: center; background: #2b2b2b; }
+  #bar button { background: #3a3a3a; color: #ddd; border: 0; border-radius: 6px; width: 32px; height: 30px; font-size: 16px; cursor: pointer; }
+  #url { flex: 1; min-width: 0; height: 30px; padding: 0 10px; border-radius: 15px; border: 0; background: #3a3a3a; color: #eee; font-size: 14px; }
+  #status { font-size: 12px; color: #aaa; white-space: nowrap; }
+  #screen { flex: 1; width: 100%; min-height: 0; display: block; touch-action: none; cursor: default; background: #fff; }
+  #keys { position: fixed; left: 0; top: 0; width: 1px; height: 1px; opacity: 0; border: 0; padding: 0; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <button id="back" title="Back">&#8592;</button>
+  <button id="forward" title="Forward">&#8594;</button>
+  <button id="reload" title="Reload">&#8635;</button>
+  <input id="url" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="Search or enter address">
+  <button id="kbd" title="Keyboard">&#9000;</button>
+  <span id="status"></span>
+</div>
+<canvas id="screen"></canvas>
+<input id="keys" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="Keyboard input">
+<script type="module">
+  import init, { start } from "./pkg/rb_client.js";
+  await init();
+  start();
+</script>
+</body>
+</html>

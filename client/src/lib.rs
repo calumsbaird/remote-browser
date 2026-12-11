@@ -1,0 +1,362 @@
+//! remote-browser web client. All of it is Rust; the page only loads it and calls [`start`].
+mod transport;
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use rb_proto::{Button, Key, Mouse, MouseKind, NavAction, ToClient, ToHost};
+use transport::{LinkState, Transport, WsTransport};
+use wasm_bindgen::prelude::*;
+use wasm_bindgen_futures::JsFuture;
+use web_sys::{
+    AddEventListenerOptions, Blob, BlobPropertyBag, CanvasRenderingContext2d, ClipboardEvent, Document, EventTarget,
+    HtmlCanvasElement, HtmlElement, HtmlInputElement, ImageBitmap, InputEvent, KeyboardEvent, MouseEvent,
+    PointerEvent, WheelEvent, Window,
+};
+
+struct App {
+    win: Window,
+    doc: Document,
+    canvas: HtmlCanvasElement,
+    ctx: CanvasRenderingContext2d,
+    /// A hidden text field that holds keyboard focus, so phones show their keyboard.
+    keys: HtmlInputElement,
+    url: HtmlInputElement,
+    status: HtmlElement,
+    link: RefCell<Option<Rc<WsTransport>>>,
+    /// Page size (CSS px) of the last frame, for mapping pointer positions.
+    frame_size: Cell<(f64, f64)>,
+    is_mac: bool,
+    resize_timer: Cell<Option<i32>>,
+    touch: Cell<Option<Touch>>,
+}
+
+#[derive(Clone, Copy)]
+struct Touch {
+    x: f64,
+    y: f64,
+    last_x: f64,
+    last_y: f64,
+    scrolling: bool,
+}
+
+fn el<T: JsCast>(doc: &Document, id: &str) -> Result<T, JsValue> {
+    doc.get_element_by_id(id).ok_or_else(|| JsValue::from_str(&format!("#{id} missing")))?.dyn_into::<T>().map_err(|_| JsValue::from_str(&format!("#{id} has the wrong type")))
+}
+
+fn listen<E: JsCast + 'static>(target: &EventTarget, name: &str, passive: bool, f: impl FnMut(E) + 'static) {
+    let mut f = f;
+    let cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |e: web_sys::Event| f(e.unchecked_into::<E>()));
+    let opts = AddEventListenerOptions::new();
+    opts.set_passive(passive);
+    let _ = target.add_event_listener_with_callback_and_add_event_listener_options(name, cb.as_ref().unchecked_ref(), &opts);
+    cb.forget();
+}
+
+/// Start the client. Expects #screen (canvas), #keys (input), #url (input), #status, and #back, #forward, #reload, #kbd buttons.
+#[wasm_bindgen]
+pub fn start() -> Result<(), JsValue> {
+    console_error_panic_hook::set_once();
+    let win = web_sys::window().ok_or("no window")?;
+    let doc = win.document().ok_or("no document")?;
+    let canvas: HtmlCanvasElement = el(&doc, "screen")?;
+    let ctx = canvas.get_context("2d")?.ok_or("no 2d context")?.dyn_into::<CanvasRenderingContext2d>()?;
+    let is_mac = win.navigator().platform().map(|p| p.starts_with("Mac") || p.starts_with("iP")).unwrap_or(false);
+    let app = Rc::new(App {
+        keys: el(&doc, "keys")?,
+        url: el(&doc, "url")?,
+        status: el(&doc, "status")?,
+        win: win.clone(),
+        doc: doc.clone(),
+        canvas,
+        ctx,
+        link: RefCell::new(None),
+        frame_size: Cell::new((1.0, 1.0)),
+        is_mac,
+        resize_timer: Cell::new(None),
+        touch: Cell::new(None),
+    });
+
+    let loc = win.location();
+    let token = loc.hash()?.trim_start_matches('#').split('&').find_map(|kv| kv.strip_prefix("t=").map(str::to_string)).unwrap_or_default();
+    let scheme = if loc.protocol()? == "https:" { "wss" } else { "ws" };
+    let ws_url = format!("{scheme}://{}/ws?t={}", loc.host()?, js_sys::encode_uri_component(&token));
+
+    let a = app.clone();
+    let b = app.clone();
+    let link = WsTransport::connect(ws_url, move |m| a.clone().on_message(m), move |s| b.on_link(s));
+    *app.link.borrow_mut() = Some(link);
+
+    app.clone().wire_input();
+    app.clone().wire_toolbar()?;
+    let a = app.clone();
+    listen::<web_sys::Event>(&win, "resize", true, move |_| a.clone().schedule_resize());
+    app.fit_canvas();
+    let _ = app.keys.focus();
+    Ok(())
+}
+
+impl App {
+    fn send(&self, m: ToHost) {
+        if let Some(l) = self.link.borrow().as_ref() {
+            l.send(&m);
+        }
+    }
+
+    fn set_status(&self, s: &str) {
+        self.status.set_text_content(Some(s));
+    }
+
+    fn view(&self) -> (u32, u32, f32) {
+        let w = self.canvas.client_width().max(1) as u32;
+        let h = self.canvas.client_height().max(1) as u32;
+        (w, h, self.win.device_pixel_ratio() as f32)
+    }
+
+    fn fit_canvas(&self) {
+        let (w, h, s) = self.view();
+        self.canvas.set_width((w as f32 * s).round() as u32);
+        self.canvas.set_height((h as f32 * s).round() as u32);
+    }
+
+    fn schedule_resize(self: Rc<Self>) {
+        if let Some(t) = self.resize_timer.take() {
+            self.win.clear_timeout_with_handle(t);
+        }
+        let me = self.clone();
+        let f = Closure::once_into_js(move || {
+            me.resize_timer.set(None);
+            me.fit_canvas();
+            let (width, height, scale) = me.view();
+            me.send(ToHost::Resize { width, height, scale });
+        });
+        let id = self.win.set_timeout_with_callback_and_timeout_and_arguments_0(f.unchecked_ref(), 150).ok();
+        self.resize_timer.set(id);
+    }
+
+    fn on_link(&self, s: LinkState) {
+        match s {
+            LinkState::Connecting => self.set_status("Connecting…"),
+            LinkState::Closed => self.set_status("Disconnected, retrying…"),
+            LinkState::Open => {
+                self.set_status("");
+                let (width, height, scale) = self.view();
+                self.send(ToHost::Hello { version: rb_proto::VERSION, width, height, scale });
+            }
+        }
+    }
+
+    fn on_message(self: Rc<Self>, m: ToClient) {
+        match m {
+            ToClient::Hello { .. } => {}
+            ToClient::Frame { seq, width, height, jpeg } => {
+                self.frame_size.set((width as f64, height as f64));
+                wasm_bindgen_futures::spawn_local(async move {
+                    if let Err(e) = self.draw(&jpeg).await {
+                        web_sys::console::warn_2(&"could not draw frame".into(), &e);
+                    }
+                    // Acking after drawing keeps at most one frame in flight, so a slow link
+                    // gets fewer, fresher frames instead of a queue.
+                    self.send(ToHost::FrameAck { seq });
+                });
+            }
+            ToClient::Page { url, title, .. } => {
+                if self.doc.active_element().map(|e| e != *self.url.unchecked_ref::<web_sys::Element>()).unwrap_or(true) {
+                    self.url.set_value(&url);
+                }
+                self.doc.set_title(if title.is_empty() { "remote-browser" } else { &title });
+            }
+            ToClient::Error { message } => {
+                self.set_status(&message);
+                web_sys::console::warn_1(&message.into());
+            }
+        }
+    }
+
+    async fn draw(&self, jpeg: &[u8]) -> Result<(), JsValue> {
+        let arr = js_sys::Array::of1(&js_sys::Uint8Array::from(jpeg));
+        let opts = BlobPropertyBag::new();
+        opts.set_type("image/jpeg");
+        let blob = Blob::new_with_u8_array_sequence_and_options(&arr, &opts)?;
+        let bmp: ImageBitmap = JsFuture::from(self.win.create_image_bitmap_with_blob(&blob)?).await?.dyn_into()?;
+        self.ctx.draw_image_with_image_bitmap_and_dw_and_dh(&bmp, 0.0, 0.0, self.canvas.width() as f64, self.canvas.height() as f64)?;
+        bmp.close();
+        Ok(())
+    }
+
+    /// Canvas position to page position in CSS pixels.
+    fn page_pos(&self, client_x: f64, client_y: f64) -> (f32, f32) {
+        let r = self.canvas.get_bounding_client_rect();
+        let (fw, fh) = self.frame_size.get();
+        let x = (client_x - r.left()) * fw / r.width().max(1.0);
+        let y = (client_y - r.top()) * fh / r.height().max(1.0);
+        (x as f32, y as f32)
+    }
+
+    fn mods(&self, alt: bool, ctrl: bool, meta: bool, shift: bool) -> u8 {
+        use rb_proto::mods::*;
+        let m = (alt as u8 * ALT) | (ctrl as u8 * CTRL) | (meta as u8 * META) | (shift as u8 * SHIFT);
+        rb_proto::host_mods(m, self.is_mac)
+    }
+
+    fn mouse(&self, kind: MouseKind, e: &MouseEvent, dx: f64, dy: f64) {
+        let (x, y) = self.page_pos(e.client_x() as f64, e.client_y() as f64);
+        let button = if matches!(kind, MouseKind::Down | MouseKind::Up) { Button::from_dom(e.button()) } else { Button::None };
+        self.send(ToHost::Mouse(Mouse {
+            kind,
+            x,
+            y,
+            button,
+            buttons: e.buttons() as u8,
+            clicks: if matches!(kind, MouseKind::Down | MouseKind::Up) { e.detail().clamp(1, 3) as u8 } else { 0 },
+            mods: self.mods(e.alt_key(), e.ctrl_key(), e.meta_key(), e.shift_key()),
+            dx: dx as f32,
+            dy: dy as f32,
+        }));
+    }
+
+    fn tap(&self, x: f64, y: f64) {
+        let (x, y) = self.page_pos(x, y);
+        let m = |kind, buttons| ToHost::Mouse(Mouse { kind, x, y, button: Button::Left, buttons, clicks: 1, mods: 0, dx: 0.0, dy: 0.0 });
+        self.send(m(MouseKind::Move, 0));
+        self.send(m(MouseKind::Down, 1));
+        self.send(m(MouseKind::Up, 0));
+    }
+
+    fn wheel_at(&self, x: f64, y: f64, dx: f64, dy: f64) {
+        let (x, y) = self.page_pos(x, y);
+        self.send(ToHost::Mouse(Mouse { kind: MouseKind::Wheel, x, y, button: Button::None, buttons: 0, clicks: 0, mods: 0, dx: dx as f32, dy: dy as f32 }));
+    }
+
+    fn wire_input(self: Rc<Self>) {
+        let c: &EventTarget = self.canvas.as_ref();
+
+        // Pointer: a mouse goes across as is; a finger taps, and drags to scroll.
+        let a = self.clone();
+        listen::<PointerEvent>(c, "pointerdown", false, move |e| {
+            e.prevent_default();
+            if e.pointer_type() == "touch" {
+                let (x, y) = (e.client_x() as f64, e.client_y() as f64);
+                a.touch.set(Some(Touch { x, y, last_x: x, last_y: y, scrolling: false }));
+            } else {
+                // On a phone, focusing the field opens the keyboard, so that waits for the keyboard button.
+                let _ = a.keys.focus();
+                let _ = a.canvas.set_pointer_capture(e.pointer_id());
+                a.mouse(MouseKind::Down, &e, 0.0, 0.0);
+            }
+        });
+        let a = self.clone();
+        listen::<PointerEvent>(c, "pointermove", false, move |e| {
+            if e.pointer_type() == "touch" {
+                if let Some(mut t) = a.touch.get() {
+                    let (x, y) = (e.client_x() as f64, e.client_y() as f64);
+                    if !t.scrolling && ((x - t.x).abs() > 8.0 || (y - t.y).abs() > 8.0) {
+                        t.scrolling = true;
+                    }
+                    if t.scrolling {
+                        a.wheel_at(x, y, t.last_x - x, t.last_y - y);
+                    }
+                    t.last_x = x;
+                    t.last_y = y;
+                    a.touch.set(Some(t));
+                }
+            } else {
+                a.mouse(MouseKind::Move, &e, 0.0, 0.0);
+            }
+        });
+        let a = self.clone();
+        listen::<PointerEvent>(c, "pointerup", false, move |e| {
+            if e.pointer_type() == "touch" {
+                if let Some(t) = a.touch.take() {
+                    if !t.scrolling {
+                        a.tap(t.x, t.y);
+                    }
+                }
+            } else {
+                a.mouse(MouseKind::Up, &e, 0.0, 0.0);
+            }
+        });
+        let a = self.clone();
+        listen::<PointerEvent>(c, "pointercancel", false, move |_| a.touch.set(None));
+        let a = self.clone();
+        listen::<WheelEvent>(c, "wheel", false, move |e| {
+            e.prevent_default();
+            // deltaMode 1 is lines, 2 is pages.
+            let k = match e.delta_mode() { 1 => 40.0, 2 => 800.0, _ => 1.0 };
+            a.mouse(MouseKind::Wheel, &e, e.delta_x() * k, e.delta_y() * k);
+        });
+        listen::<MouseEvent>(c, "contextmenu", false, |e| e.prevent_default());
+
+        // Keyboard, through the hidden field.
+        let k: &EventTarget = self.keys.as_ref();
+        let a = self.clone();
+        listen::<KeyboardEvent>(k, "keydown", false, move |e| a.key(&e, true));
+        let a = self.clone();
+        listen::<KeyboardEvent>(k, "keyup", false, move |e| a.key(&e, false));
+        // Phone keyboards and IMEs send text, not keys.
+        let a = self.clone();
+        listen::<InputEvent>(k, "input", false, move |e| {
+            if let Some(t) = e.data() {
+                if !t.is_empty() {
+                    a.send(ToHost::Text { text: t });
+                }
+            }
+            a.keys.set_value("");
+        });
+        let a = self.clone();
+        listen::<ClipboardEvent>(k, "paste", false, move |e| {
+            e.prevent_default();
+            if let Some(t) = e.clipboard_data().and_then(|d| d.get_data("text/plain").ok()) {
+                a.send(ToHost::Text { text: t });
+            }
+        });
+    }
+
+    fn key(&self, e: &KeyboardEvent, down: bool) {
+        let key = e.key();
+        // 229 / "Process" / "Unidentified" come from IMEs and phone keyboards; their text arrives as an input event.
+        if e.key_code() == 229 || key == "Process" || key == "Unidentified" || e.is_composing() {
+            return;
+        }
+        let mods = self.mods(e.alt_key(), e.ctrl_key(), e.meta_key(), e.shift_key());
+        // Let the local browser paste, so the paste event can carry the local clipboard across.
+        if down && mods == rb_proto::mods::CTRL && key.eq_ignore_ascii_case("v") {
+            return;
+        }
+        e.prevent_default();
+        self.send(ToHost::Key(Key {
+            down,
+            text: if down { rb_proto::key_text(&key, mods) } else { None },
+            key,
+            code: e.code(),
+            key_code: e.key_code(),
+            mods,
+            repeat: e.repeat(),
+        }));
+    }
+
+    fn wire_toolbar(self: Rc<Self>) -> Result<(), JsValue> {
+        let a = self.clone();
+        listen::<KeyboardEvent>(self.url.as_ref(), "keydown", false, move |e| {
+            if e.key() == "Enter" {
+                e.prevent_default();
+                a.send(ToHost::Navigate { url: a.url.value() });
+                let _ = a.keys.focus();
+            }
+        });
+        for (id, action) in [("back", NavAction::Back), ("forward", NavAction::Forward), ("reload", NavAction::Reload)] {
+            let a = self.clone();
+            let b: HtmlElement = el(&self.doc, id)?;
+            listen::<MouseEvent>(b.as_ref(), "click", false, move |_| {
+                a.send(ToHost::Go(action));
+                let _ = a.keys.focus();
+            });
+        }
+        let a = self.clone();
+        let kbd: HtmlElement = el(&self.doc, "kbd")?;
+        listen::<MouseEvent>(kbd.as_ref(), "click", false, move |_| {
+            let _ = a.keys.focus();
+        });
+        Ok(())
+    }
+}

@@ -35,13 +35,13 @@ The browser is the Chrome or Chromium installed on the machine. Where there is n
 It runs as a normal headful browser with its own persistent profile (`--profile`), so logins stay between runs. It can't share your desktop Chrome's profile: Chrome no longer allows DevTools control of its default profile. The host drives it over a pipe, so no DevTools port is open, and stops it and its display when it exits.
 
 ```sh
-rustup target add wasm32-unknown-unknown
-cargo install wasm-bindgen-cli --version 0.2.130
-./scripts/build-client.sh          # web client: Rust compiled to WebAssembly
+./scripts/build-client.sh --container   # web client: Rust compiled to WebAssembly, in the build image (Podman or Docker)
 cargo run --release -p rb-host     # prints a QR code, a pairing code and http://127.0.0.1:8080/#t=<token>
 ```
 
 From another device, scan the QR code, or open [browser.csbaird.com](https://browser.csbaird.com) and enter the pairing code (like `42-maple-otter`). The two ends then pin each other's keys, and that device reconnects by itself from then on. The panel shows the route in use (relay, direct, LAN or TURN) and its round trip. Pairing goes through the HP2P connection manager at `hp2p.csbaird.com` (`--worker` changes it); `--no-pair` keeps the saved pairings without offering a new code, `--no-hp2p` turns HP2P off, and `rb-host --unpair` forgets every paired device.
+
+The build image (`Dockerfile`) pins Rust, wasm-bindgen-cli, clang, wasm-opt and wrangler, and CI builds in the same image. To build without it you need `rustup target add wasm32-unknown-unknown`, `cargo install wasm-bindgen-cli --version 0.2.130`, clang, and binaryen's `wasm-opt` for a smaller file. `scripts/container.sh` runs any command in the image, for example `scripts/container.sh wrangler deploy -c site/wrangler.jsonc` with `CLOUDFLARE_API_TOKEN` set.
 
 On the host machine itself you can also open the printed local address. It serves on 127.0.0.1 only; the token in the address is needed to connect. `rb-host --help` lists the options.
 

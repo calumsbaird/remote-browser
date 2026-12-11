@@ -30,6 +30,9 @@ struct View {
 
 pub struct Options {
     pub jpeg_quality: u8,
+    /// When the browser has a private Wayland display, the viewer's size is set on that display's
+    /// output, so the window really is that size. Otherwise the page's size is emulated.
+    pub output: Option<std::sync::Arc<crate::display::Compositor>>,
 }
 
 struct Driver {
@@ -121,8 +124,11 @@ impl Driver {
     }
 
     async fn apply_view(&mut self) -> Result<()> {
-        let Some(s) = self.session().map(str::to_string) else { return Ok(()) };
         let v = self.view;
+        if let Some(out) = &self.opts.output {
+            return out.set_size(v.width, v.height, v.scale).await;
+        }
+        let Some(s) = self.session().map(str::to_string) else { return Ok(()) };
         self.cdp
             .call(
                 "Emulation.setDeviceMetricsOverride",

@@ -27,7 +27,7 @@ struct App {
     panel: HtmlElement,
     link: RefCell<Option<Rc<WsTransport>>>,
     /// Page size (CSS px) of the last frame, for mapping pointer positions.
-    frame_size: Cell<(f64, f64)>,
+    frame_size: Cell<Option<(f64, f64)>>,
     /// Whether Command acts as Ctrl on the host. Defaults to on for Macs; a setting in the panel.
     cmd_is_ctrl: Cell<bool>,
     resize_timer: Cell<Option<i32>>,
@@ -88,7 +88,7 @@ pub fn start() -> Result<(), JsValue> {
         canvas,
         ctx,
         link: RefCell::new(None),
-        frame_size: Cell::new((1.0, 1.0)),
+        frame_size: Cell::new(None),
         cmd_is_ctrl: Cell::new(is_mac),
         resize_timer: Cell::new(None),
         touch: Cell::new(None),
@@ -184,7 +184,7 @@ impl App {
         match m {
             ToClient::Hello { .. } => {}
             ToClient::Frame { seq, width, height, jpeg } => {
-                self.frame_size.set((width as f64, height as f64));
+                self.frame_size.set(Some((width as f64, height as f64)));
                 wasm_bindgen_futures::spawn_local(async move {
                     if let Err(e) = self.draw(&jpeg).await {
                         web_sys::console::warn_2(&"could not draw frame".into(), &e);
@@ -221,7 +221,8 @@ impl App {
     /// Canvas position to page position in CSS pixels.
     fn page_pos(&self, client_x: f64, client_y: f64) -> (f32, f32) {
         let r = self.canvas.get_bounding_client_rect();
-        let (fw, fh) = self.frame_size.get();
+        // Before the first frame, the page is the size this view asked for, so positions map one to one.
+        let (fw, fh) = self.frame_size.get().unwrap_or((r.width(), r.height()));
         let x = (client_x - r.left()) * fw / r.width().max(1.0);
         let y = (client_y - r.top()) * fh / r.height().max(1.0);
         (x as f32, y as f32)

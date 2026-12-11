@@ -77,7 +77,7 @@ async fn viewer_sees_frames_and_drives_the_browser() {
     let url = mock_browser(log.clone()).await;
     let (cdp, events) = Cdp::connect(&url).await.unwrap();
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(64);
-    tokio::spawn(driver::run(cdp, events, cmd_rx, driver::Options { jpeg_quality: 70 }));
+    tokio::spawn(driver::run(cdp, events, cmd_rx, driver::Options { jpeg_quality: 70, output: None }));
 
     let client_dir = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../client/web"));
     let app = server::router(client_dir, "tok".into(), cmd_tx);

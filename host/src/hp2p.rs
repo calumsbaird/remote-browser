@@ -1,0 +1,274 @@
+//! The HP2P transport: devices pair once with a short code, then reach the host from
+//! anywhere over a peer to peer session (github.com/calumsbaird/hp2p).
+//!
+//! Every session starts on the connection manager's relay over HTTPS and then moves to a
+//! direct path (a WebRTC data channel with a browser) without a pause. Each end pins the
+//! other's key at pairing, so later sessions need no code. The viewer opens one stream and
+//! sends [`rb_proto::frame`]d messages; the host answers on the same stream. It feeds the
+//! same [`Cmd`] channel as the local WebSocket.
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use hp2p::{Options, PairRecord, Session};
+use iroh::endpoint::{RecvStream, SendStream};
+use rb_proto::{ToClient, ToHost};
+use tokio::sync::mpsc;
+use tracing::{debug, info, warn};
+
+use crate::driver::Cmd;
+
+/// Default connection manager: the project's public HP2P Worker.
+pub const DEFAULT_WORKER: &str = "https://hp2p.csbaird.com";
+/// Default web client for invite links.
+pub const DEFAULT_SITE: &str = "https://browser.csbaird.com";
+/// Saved pairings kept; the oldest go first.
+const MAX_PAIRS: usize = 16;
+/// A code lives 10 minutes on the Worker; take a new one a little before that.
+const CODE_LIFETIME: Duration = Duration::from_secs(9 * 60 + 30);
+
+pub struct Config {
+    /// Connection manager (HP2P Worker) base URL.
+    pub worker: String,
+    /// Web client that invite links open.
+    pub site: String,
+    /// Where pairings are kept (they hold this host's private key for each pair).
+    pub dir: PathBuf,
+    /// Keep a pairing code available for new devices.
+    pub pair: bool,
+}
+
+/// Viewer ids for HP2P sessions, kept apart from the local server's.
+static NEXT_ID: AtomicU64 = AtomicU64::new(1 << 32);
+
+/// Serve paired devices, and pair new ones while `cfg.pair` is on. Runs until the host stops.
+pub async fn run(cfg: Config, cmds: mpsc::Sender<Cmd>) -> Result<()> {
+    make_private_dir(&cfg.dir)?;
+    let cfg = Arc::new(cfg);
+    let saved = load(&cfg.dir);
+    if !saved.is_empty() {
+        info!("{} paired device(s) can reconnect (pairings in {})", saved.len(), cfg.dir.display());
+    }
+    for (path, rec) in saved {
+        tokio::spawn(peer_loop(cfg.clone(), path, rec, None, cmds.clone()));
+    }
+    if !cfg.pair {
+        std::future::pending::<()>().await;
+    }
+    let mut backoff = Duration::from_secs(2);
+    loop {
+        let hosting = match hp2p::host(options(&cfg.worker)).await {
+            Ok(h) => h,
+            Err(e) => {
+                warn!("couldn't get a pairing code from {}: {e:#}", cfg.worker);
+                report("pair.host", "pairing", &cfg.worker, &e);
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(60));
+                continue;
+            }
+        };
+        backoff = Duration::from_secs(2);
+        let code = hosting.code.to_string();
+        show_code(&cfg.site, &code);
+        match tokio::time::timeout(CODE_LIFETIME, hosting.wait()).await {
+            Err(_) => info!("pairing code {code} expired; here is a new one"),
+            Ok(Err(e)) => {
+                warn!("pairing with code {code} failed: {e:#}");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            Ok(Ok(session)) => {
+                let rec = session.pair_record();
+                let path = cfg.dir.join(format!("{}.json", &rec.peer[..16.min(rec.peer.len())]));
+                match save(&path, &rec) {
+                    Ok(()) => info!("paired with a new device; it reconnects with no code from now on"),
+                    Err(e) => warn!("paired, but couldn't save the pairing: {e:#}"),
+                }
+                prune(&cfg.dir);
+                tokio::spawn(peer_loop(cfg.clone(), path, rec, Some(session), cmds.clone()));
+            }
+        }
+    }
+}
+
+fn options(worker: &str) -> Options {
+    Options::new(worker.to_string())
+}
+
+fn report(code: &str, stage: &'static str, worker: &str, e: &anyhow::Error) {
+    hp2p::errors::spawn_report(worker, hp2p::errors::ErrorReport::new(code, "rb-host", stage, e));
+}
+
+/// Print the code, the invite link and a QR code of the link for a phone to scan.
+fn show_code(site: &str, code: &str) {
+    let link = format!("{}/#pair={code}", site.trim_end_matches('/'));
+    let qr = qrcode::QrCode::new(link.as_bytes())
+        .map(|q| q.render::<qrcode::render::unicode::Dense1x2>().quiet_zone(true).build())
+        .unwrap_or_default();
+    println!("{qr}\nPair a device: scan the code above, open {link}\nor enter the code {code} at {site}\n");
+    info!("pairing code {code} ({link})");
+}
+
+/// Keep one paired device served: wait for it, serve it, wait again.
+async fn peer_loop(cfg: Arc<Config>, path: PathBuf, rec: PairRecord, mut first: Option<Session>, cmds: mpsc::Sender<Cmd>) {
+    let short = rec.peer.chars().take(8).collect::<String>();
+    let mut backoff = Duration::from_secs(1);
+    let mut failures = 0u32;
+    loop {
+        if !path.exists() {
+            info!(device = %short, "pairing removed; no longer waiting for this device");
+            return;
+        }
+        let s = match first.take() {
+            Some(s) => Ok(s),
+            // An empty Worker means the one the pair was made on.
+            None => hp2p::reconnect(options(""), &rec).await,
+        };
+        match s {
+            Ok(s) => {
+                backoff = Duration::from_secs(1);
+                failures = 0;
+                serve(s, &short, &cmds).await;
+            }
+            Err(e) => {
+                failures += 1;
+                if failures == 3 {
+                    report("session.reconnect", "relay", &cfg.worker, &e);
+                }
+                debug!(device = %short, "waiting for the device failed: {e:#}");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
+        }
+    }
+}
+
+/// Serve one session until it ends. A new connection from the same device (a page reload,
+/// a network change) replaces it straight away rather than waiting for the old one to time out.
+async fn serve(s: Session, device: &str, cmds: &mpsc::Sender<Cmd>) {
+    let s = Arc::new(s);
+    let ev = s.clone();
+    let dev = device.to_string();
+    let events = tokio::spawn(async move {
+        while let Some(e) = ev.next_event().await {
+            info!(device = %dev, "{e}");
+        }
+    });
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let viewer = async {
+        let Some((send, recv)) = s.accept().await else { return };
+        let (tx, rx) = mpsc::channel::<ToClient>(16);
+        if cmds.send(Cmd::Connect { id, tx }).await.is_err() {
+            return;
+        }
+        tokio::select! {
+            r = write_loop(send, rx) => if let Err(e) = r { debug!("viewer stream: {e:#}") },
+            r = read_loop(recv, id, cmds) => if let Err(e) = r { debug!("viewer stream: {e:#}") },
+        }
+        let _ = cmds.send(Cmd::Disconnect { id }).await;
+    };
+    let replaced = async {
+        // The device is back on a new connection: drop this one so it can come in.
+        loop {
+            let Some(inc) = s.endpoint.accept().await else { return std::future::pending().await };
+            if let Ok(c) = inc.await {
+                if c.remote_id() == s.peer {
+                    c.close(2u32.into(), b"retry");
+                    return;
+                }
+                c.close(1u32.into(), b"not paired");
+            }
+        }
+    };
+    let (route, rtt) = s.current_route();
+    info!(device = %device, route = %route, rtt_ms = rtt.map(|d| d.as_millis() as u64).unwrap_or(0), "device connected");
+    tokio::select! {
+        _ = viewer => {}
+        e = s.conn.closed() => debug!(device = %device, "session closed: {e}"),
+        _ = replaced => info!(device = %device, "device reconnected; replacing its old session"),
+    }
+    let _ = cmds.send(Cmd::Disconnect { id }).await;
+    s.conn.close(0u32.into(), b"bye");
+    s.endpoint.close().await;
+    events.abort();
+    info!(device = %device, "device disconnected");
+}
+
+async fn write_loop(mut send: SendStream, mut rx: mpsc::Receiver<ToClient>) -> Result<()> {
+    while let Some(m) = rx.recv().await {
+        send.write_all(&rb_proto::frame(&m)).await?;
+    }
+    Ok(())
+}
+
+async fn read_loop(mut recv: RecvStream, id: u64, cmds: &mpsc::Sender<Cmd>) -> Result<()> {
+    let mut len = [0u8; 4];
+    loop {
+        recv.read_exact(&mut len).await?;
+        let n = u32::from_le_bytes(len) as usize;
+        anyhow::ensure!(n <= rb_proto::MAX_FRAME, "message of {n} bytes is too big");
+        let mut buf = vec![0u8; n];
+        recv.read_exact(&mut buf).await?;
+        match rb_proto::decode::<ToHost>(&buf) {
+            Ok(msg) => cmds.send(Cmd::Msg { id, msg }).await.context("driver stopped")?,
+            Err(e) => warn!("bad message from viewer: {e}"),
+        }
+    }
+}
+
+fn load(dir: &Path) -> Vec<(PathBuf, PairRecord)> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else { return out };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.extension().and_then(|x| x.to_str()) != Some("json") {
+            continue;
+        }
+        match std::fs::read(&p).map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice::<PairRecord>(&b)?)) {
+            Ok(r) if r.role == "host" => out.push((p, r)),
+            Ok(_) => {}
+            Err(e) => warn!("skipping {}: {e:#}", p.display()),
+        }
+    }
+    out
+}
+
+/// Keep the newest [`MAX_PAIRS`] pairings. Each one keeps a connection to the Worker open
+/// while it waits, so old pairings from cleared browsers shouldn't pile up.
+fn prune(dir: &Path) {
+    let mut all = load(dir);
+    if all.len() <= MAX_PAIRS {
+        return;
+    }
+    all.sort_by_key(|(_, r)| std::cmp::Reverse(r.paired_at));
+    for (p, _) in all.into_iter().skip(MAX_PAIRS) {
+        info!("forgetting the oldest pairing {}", p.display());
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// Forget every paired device.
+pub fn forget_all(dir: &Path) -> Result<usize> {
+    let all = load(dir);
+    for (p, _) in &all {
+        std::fs::remove_file(p).with_context(|| format!("removing {}", p.display()))?;
+    }
+    Ok(all.len())
+}
+
+fn save(path: &Path, rec: &PairRecord) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_extension("tmp");
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+    f.write_all(&serde_json::to_vec_pretty(rec)?)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn make_private_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).with_context(|| format!("creating {}", dir.display()))
+}

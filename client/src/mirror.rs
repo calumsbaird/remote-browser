@@ -590,10 +590,10 @@ impl MirrorView {
                 }
             }
         } else if let Some(e) = self.node(id).and_then(|n| as_element(&n)) {
-            if (e.scroll_left(), e.scroll_top()) != (xi, yi) {
+            if (e.scroll_left().round() as i32, e.scroll_top().round() as i32) != (xi, yi) {
                 self.expect_scroll.borrow_mut().insert(id, (xi, yi));
-                e.set_scroll_left(xi);
-                e.set_scroll_top(yi);
+                e.set_scroll_left(xi as f64);
+                e.set_scroll_top(yi as f64);
             }
         }
     }

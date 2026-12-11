@@ -9,6 +9,15 @@ edition = "2021"
 publish = false
 license = "MIT OR Apache-2.0"
 
+# HP2P, the peer to peer layer (github.com/calumsbaird/hp2p), pinned to one commit.
+[workspace.dependencies]
+hp2p = { git = "https://github.com/calumsbaird/hp2p", rev = "1491983c36e45a91a2375fe995a7316269326b7b" }
+
+# HP2P needs its patched iroh (adds paths learned on a live connection); take it from the
+# same commit.
+[patch.crates-io]
+iroh = { git = "https://github.com/calumsbaird/hp2p", rev = "1491983c36e45a91a2375fe995a7316269326b7b" }
+
 [profile.release]
 lto = true
 
@@ -19,4 +28,6 @@ inherits = "release"
 opt-level = "z"
 codegen-units = 1
 panic = "abort"
-strip = true
+# Keep the target_features section that wasm-bindgen reads; the build script has wasm-bindgen
+# drop the name and producers sections instead.
+strip = "debuginfo"

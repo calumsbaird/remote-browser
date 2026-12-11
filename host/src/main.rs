@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
-use rb_host::{cdp::Cdp, display::Mode, driver, launch, server};
+use rb_host::{cdp::Cdp, display::Mode, driver, hp2p, launch, server};
 use tracing::{info, warn};
 
 const HELP: &str = "\
@@ -26,6 +26,14 @@ OPTIONS:
   --token TOKEN      Access token for viewers [default: random]
   -h, --help         Show this help
 
+PAIRING (HP2P: reach this host from any device, peer to peer):
+  --worker URL       HP2P connection manager [default: https://hp2p.csbaird.com]
+  --site URL         Web client that pairing links open [default: https://browser.csbaird.com]
+  --no-pair          Show no pairing code; only devices paired earlier can connect
+  --no-hp2p          Local port only: no pairing, no peer to peer sessions
+  --pairs DIR        Where pairings are kept [default: ~/.local/share/remote-browser/pairs]
+  --unpair           Forget every paired device, then exit
+
 DISPLAY:
   The host has its own Wayland compositor and H.264 encoder built in, so the browser
   gets a private display off your desktop and the page streams as video with nothing
@@ -48,6 +56,12 @@ struct Args {
     video: bool,
     download: bool,
     token: Option<String>,
+    worker: String,
+    site: String,
+    pair: bool,
+    hp2p: bool,
+    pairs: PathBuf,
+    unpair: bool,
 }
 
 fn parse() -> Result<Args> {
@@ -64,6 +78,12 @@ fn parse() -> Result<Args> {
         video: true,
         download: true,
         token: None,
+        worker: hp2p::DEFAULT_WORKER.into(),
+        site: hp2p::DEFAULT_SITE.into(),
+        pair: true,
+        hp2p: true,
+        pairs: data.join("remote-browser/pairs"),
+        unpair: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -80,6 +100,12 @@ fn parse() -> Result<Args> {
             "--token" => a.token = Some(val()?),
             "--no-video" => a.video = false,
             "--no-download" => a.download = false,
+            "--worker" => a.worker = val()?,
+            "--site" => a.site = val()?,
+            "--no-pair" => a.pair = false,
+            "--no-hp2p" => a.hp2p = false,
+            "--pairs" => a.pairs = val()?.into(),
+            "--unpair" => a.unpair = true,
             "-h" | "--help" => {
                 print!("{HELP}");
                 std::process::exit(0);
@@ -116,6 +142,11 @@ async fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "rb_host=info".into()))
         .init();
     let args = parse()?;
+    if args.unpair {
+        let n = hp2p::forget_all(&args.pairs)?;
+        println!("Forgot {n} paired device(s).");
+        return Ok(());
+    }
     if !args.client.join("index.html").is_file() {
         warn!("no web client at {}; build it with scripts/build-client.sh", args.client.display());
     }
@@ -151,12 +182,25 @@ async fn main() -> Result<()> {
     }
     let shown = if addr.ip().is_unspecified() { format!("127.0.0.1:{}", addr.port()) } else { addr.to_string() };
     info!("open http://{shown}/#t={token}");
+    let peer = {
+        let cfg = hp2p::Config { worker: args.worker.clone(), site: args.site.clone(), dir: args.pairs.clone(), pair: args.pair };
+        let cmds = cmd_tx.clone();
+        let on = args.hp2p;
+        async move {
+            if on {
+                hp2p::run(cfg, cmds).await
+            } else {
+                std::future::pending().await
+            }
+        }
+    };
     let app = server::router(args.client.clone(), token, cmd_tx);
     let serve = axum::serve(listener, app);
 
     tokio::select! {
         r = drive => r.context("browser driver stopped")?,
         r = serve => r.context("server stopped")?,
+        r = peer => r.context("pairing stopped")?,
         s = stop_signal() => info!("{s}: stopping"),
     }
     drop(running);

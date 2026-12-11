@@ -7,7 +7,7 @@ use std::rc::{Rc, Weak};
 
 use mirror::MirrorView;
 use rb_proto::{Button, Key, Mouse, MouseKind, NavAction, ToClient, ToHost};
-use transport::{LinkState, Transport, WsTransport};
+use transport::{Hp2pTransport, Info, LinkState, Start, Transport, WsTransport};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
@@ -29,7 +29,13 @@ struct App {
     status: HtmlElement,
     handle: HtmlElement,
     panel: HtmlElement,
-    link: RefCell<Option<Rc<WsTransport>>>,
+    link: RefCell<Option<Rc<dyn Transport>>>,
+    /// The HP2P link, when this page reaches the host peer to peer (not over its local port).
+    hp2p: RefCell<Option<Rc<Hp2pTransport>>>,
+    /// HP2P connection manager for new pairings.
+    worker: String,
+    /// Recent lines for the connection log in the panel.
+    log: RefCell<std::collections::VecDeque<String>>,
     /// Page size (CSS px) of the last frame, for mapping pointer positions.
     frame_size: Cell<Option<(f64, f64)>>,
     /// Whether Command acts as Ctrl on the host. Defaults to on for Macs; a setting in the panel.
@@ -122,7 +128,8 @@ pub(crate) fn listen<E: JsCast + 'static>(target: &EventTarget, name: &str, pass
 
 /// Start the client. Expects #screen (canvas), #mirror (sandboxed iframe), #keys and #url (inputs), #status, #how,
 /// #handle, #panel, #cmd-ctrl and #mirror-on (checkboxes) and #back, #forward, #reload, #kbd, #reset-handle buttons.
-#[wasm_bindgen]
+// Exported as `boot`: HP2P's browser API, linked into the same module, already has a `start`.
+#[wasm_bindgen(js_name = boot)]
 pub fn start() -> Result<(), JsValue> {
     console_error_panic_hook::set_once();
     let win = web_sys::window().ok_or("no window")?;
@@ -141,6 +148,9 @@ pub fn start() -> Result<(), JsValue> {
         canvas,
         ctx,
         link: RefCell::new(None),
+        hp2p: RefCell::new(None),
+        worker: worker_url(&win),
+        log: RefCell::new(Default::default()),
         frame_size: Cell::new(None),
         cmd_is_ctrl: Cell::new(is_mac),
         resize_timer: Cell::new(None),
@@ -164,25 +174,67 @@ pub fn start() -> Result<(), JsValue> {
     app.clone().wire_toolbar()?;
     app.clone().wire_handle()?;
 
-    if token.is_empty() {
-        // Opened without a host behind it (the public site): there is nothing to connect to
-        // until pairing exists, so say so and show the docs.
-        app.set_status("Not connected");
-        app.handle.set_attribute("data-link", "none")?;
-        app.set_panel(true);
-    } else {
-        let how: HtmlElement = el(&doc, "how")?;
-        how.style().set_property("display", "none")?;
+    app.clone().wire_pairing()?;
+    if !token.is_empty() {
+        // Served by the host on its local port: talk to it over a WebSocket.
+        app.show_pairing(PairView::Local);
         let a = app.clone();
         let b = app.clone();
-        let link = WsTransport::connect(ws_url, move |m| a.clone().on_message(m), move |s| b.on_link(s));
+        let link: Rc<dyn Transport> = WsTransport::connect(ws_url, move |m| a.clone().on_message(m), move |s| b.on_link(s));
         *app.link.borrow_mut() = Some(link);
+    } else if let Some(code) = pair_code_in(&loc) {
+        // An invite link (#pair=CODE): pair now, and drop the code from the address so a
+        // reload doesn't try it again.
+        if let Ok(h) = win.history() {
+            let _ = h.replace_state_with_url(&JsValue::NULL, "", Some(&format!("{}{}", loc.pathname()?, loc.search()?)));
+        }
+        app.clone().start_hp2p(Start::Code(code));
+    } else if let Some(rec) = app.storage().and_then(|s| s.get_item(PAIR_KEY).ok().flatten()) {
+        app.clone().start_hp2p(Start::Saved(rec));
+    } else {
+        // Not paired yet: show how to pair.
+        app.set_status("Not paired with a host");
+        app.handle.set_attribute("data-link", "none")?;
+        app.show_pairing(PairView::Unpaired);
+        app.set_panel(true);
     }
     let a = app.clone();
     listen::<web_sys::Event>(&win, "resize", true, move |_| a.clone().schedule_resize());
     app.fit_canvas();
     let _ = app.keys.focus();
     Ok(())
+}
+
+/// Where the pairing is kept in localStorage. It holds this device's key for the pair.
+const PAIR_KEY: &str = "rb.pair";
+/// Default HP2P connection manager, unless the page is opened with `?worker=URL`.
+const DEFAULT_WORKER: &str = "https://hp2p.csbaird.com";
+
+fn worker_url(win: &Window) -> String {
+    let search = win.location().search().unwrap_or_default();
+    web_sys::UrlSearchParams::new_with_str(&search)
+        .ok()
+        .and_then(|p| p.get("worker"))
+        .filter(|w| w.starts_with("https://") || w.starts_with("http://"))
+        .unwrap_or_else(|| DEFAULT_WORKER.to_string())
+}
+
+/// The code in an invite link: `#pair=42-maple-otter`.
+fn pair_code_in(loc: &web_sys::Location) -> Option<String> {
+    let hash = loc.hash().ok()?;
+    let v = hash.trim_start_matches('#').split('&').find_map(|kv| kv.strip_prefix("pair=").map(str::to_string))?;
+    let v = js_sys::decode_uri_component(&v).ok()?.as_string()?;
+    (!v.trim().is_empty()).then(|| v.trim().to_string())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PairView {
+    /// Served by the host on its local port.
+    Local,
+    /// No pairing yet: show the code field.
+    Unpaired,
+    /// Paired (or pairing) over HP2P.
+    Paired,
 }
 
 impl App {
@@ -222,6 +274,132 @@ impl App {
         });
         let id = self.win.set_timeout_with_callback_and_timeout_and_arguments_0(f.unchecked_ref(), 150).ok();
         self.resize_timer.set(id);
+    }
+
+    fn start_hp2p(self: Rc<Self>, how: Start) {
+        if let Some(old) = self.hp2p.borrow_mut().take() {
+            old.stop();
+        }
+        self.show_pairing(PairView::Paired);
+        let (a, b, c) = (self.clone(), self.clone(), self.clone());
+        let link = Hp2pTransport::start(self.worker.clone(), how, move |m| a.clone().on_message(m), move |s| b.on_link(s), move |i| c.on_info(i));
+        *self.link.borrow_mut() = Some(link.clone());
+        *self.hp2p.borrow_mut() = Some(link);
+    }
+
+    fn on_info(&self, i: Info) {
+        match i {
+            Info::Paired(rec) => {
+                if let Some(s) = self.storage() {
+                    let _ = s.set_item(PAIR_KEY, &rec);
+                }
+                self.add_log("paired; this device reconnects with no code from now on".into());
+            }
+            Info::PairFailed(why) => {
+                self.add_log(format!("pairing failed: {why}"));
+                self.hp2p.borrow_mut().take();
+                self.link.borrow_mut().take();
+                self.set_status(&format!("Pairing failed: {why}"));
+                let _ = self.handle.set_attribute("data-link", "none");
+                self.show_pairing(PairView::Unpaired);
+                self.set_panel(true);
+            }
+            Info::Route(r) => {
+                let rtt = r.rtt_ms.map(|ms| format!(", {ms:.0} ms round trip")).unwrap_or_default();
+                if let Some(e) = self.doc.get_element_by_id("route") {
+                    e.set_text_content(Some(&if r.name == "none" { String::new() } else { format!("Connected {}{rtt}.", r.long) }));
+                }
+                if let Some(e) = self.doc.get_element_by_id("route-badge") {
+                    e.set_text_content(Some(if r.name == "none" { "" } else { r.short }));
+                }
+                let _ = self.handle.set_attribute("data-route", r.short);
+                self.add_log(format!("route: {} ({}){rtt}", r.short, r.name));
+            }
+            Info::Log(l) => self.add_log(l),
+        }
+    }
+
+    fn add_log(&self, line: String) {
+        let t = js_sys::Date::new_0();
+        let stamp = format!("{:02}:{:02}:{:02}", t.get_hours(), t.get_minutes(), t.get_seconds());
+        let mut log = self.log.borrow_mut();
+        // Lines can be long reports; keep the panel readable.
+        for l in line.lines() {
+            log.push_back(format!("{stamp} {l}"));
+        }
+        while log.len() > 60 {
+            log.pop_front();
+        }
+        if let Some(e) = self.doc.get_element_by_id("log") {
+            e.set_text_content(Some(&log.iter().cloned().collect::<Vec<_>>().join("\n")));
+        }
+    }
+
+    fn show_pairing(&self, v: PairView) {
+        let show = |id: &str, on: bool| {
+            if let Some(e) = self.doc.get_element_by_id(id) {
+                let _ = e.class_list().toggle_with_force("hide", !on);
+            }
+        };
+        show("pair", v == PairView::Unpaired);
+        show("unpair", v == PairView::Paired);
+        show("how", v == PairView::Unpaired);
+        show("conn-log", v != PairView::Local);
+    }
+
+    /// The code field and the button that forgets the host.
+    fn wire_pairing(self: Rc<Self>) -> Result<(), JsValue> {
+        let code: HtmlInputElement = el(&self.doc, "code")?;
+        let go: HtmlElement = el(&self.doc, "pair-go")?;
+        let a = self.clone();
+        let c = code.clone();
+        let submit = Rc::new(move || {
+            let v = c.value().trim().to_string();
+            if v.is_empty() {
+                let _ = c.focus();
+                return;
+            }
+            c.set_value("");
+            a.clone().start_hp2p(Start::Code(v));
+        });
+        let f = submit.clone();
+        listen::<MouseEvent>(go.as_ref(), "click", false, move |_| f());
+        let f = submit.clone();
+        listen::<KeyboardEvent>(code.as_ref(), "keydown", false, move |e| {
+            if e.key() == "Enter" {
+                e.prevent_default();
+                f();
+            }
+        });
+        let unpair: HtmlElement = el(&self.doc, "unpair")?;
+        let a = self.clone();
+        listen::<MouseEvent>(unpair.as_ref(), "click", false, move |_| {
+            if let Some(l) = a.hp2p.borrow_mut().take() {
+                l.stop();
+            }
+            a.link.borrow_mut().take();
+            if let Some(s) = a.storage() {
+                let _ = s.remove_item(PAIR_KEY);
+            }
+            a.set_status("Not paired with a host");
+            let _ = a.handle.set_attribute("data-link", "none");
+            let _ = a.handle.remove_attribute("data-route");
+            if let Some(e) = a.doc.get_element_by_id("route") {
+                e.set_text_content(None);
+            }
+            if let Some(e) = a.doc.get_element_by_id("route-badge") {
+                e.set_text_content(None);
+            }
+            a.show_pairing(PairView::Unpaired);
+        });
+        // Close the session when the page goes away, so the host can take the next one at once.
+        let a = self.clone();
+        listen::<web_sys::Event>(&self.win, "pagehide", true, move |_| {
+            if let Some(l) = a.hp2p.borrow().as_ref() {
+                l.close_now();
+            }
+        });
+        Ok(())
     }
 
     fn on_link(&self, s: LinkState) {
@@ -373,7 +551,7 @@ impl App {
             let ts = v.ts.get() + 1.0;
             v.ts.set(ts);
             let kind = if key { EncodedVideoChunkType::Key } else { EncodedVideoChunkType::Delta };
-            let init = EncodedVideoChunkInit::new(&js_sys::Uint8Array::from(data), ts, kind);
+            let init = EncodedVideoChunkInit::new(&js_sys::Uint8Array::from(data), ts as i32, kind);
             d.decode(&EncodedVideoChunk::new(&init)?)
         })();
         if let Err(e) = ok {

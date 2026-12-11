@@ -1,3 +1,4 @@
 # WebCodecs (VideoDecoder) is still marked unstable in web-sys.
+# getrandom 0.3 (used by HP2P) needs its browser backend named on wasm.
 [target.wasm32-unknown-unknown]
-rustflags = ["--cfg=web_sys_unstable_apis"]
+rustflags = ["--cfg=web_sys_unstable_apis", "--cfg=getrandom_backend=\"wasm_js\""]

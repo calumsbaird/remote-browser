@@ -21,6 +21,7 @@
   #handle:active { cursor: grabbing; }
   #handle .dot { position: absolute; right: 3px; top: 3px; width: 10px; height: 10px; border-radius: 50%; background: #888; border: 2px solid #111; }
   #handle[data-link="open"] .dot { background: #2fbf5b; }
+  #handle[data-link="open"][data-route="relay"] .dot, #handle[data-link="open"][data-route="TURN"] .dot { background: #3d8bfd; }
   #handle[data-link="connecting"] .dot, #handle[data-link="closed"] .dot { background: #f0a020; }
 
   #panel { position: fixed; top: 0; right: 0; bottom: 0; z-index: 2; width: min(380px, 100vw); background: var(--bg); color: var(--ink);
@@ -41,6 +42,11 @@
   #status { font-weight: 600; }
   .plain { padding: 0 12px; font-size: 14px !important; }
   label { display: flex; gap: 8px; align-items: center; margin: 6px 0; }
+  .hide { display: none !important; }
+  .badge { font-size: 12px; font-weight: 600; padding: 1px 7px; border-radius: 10px; background: var(--field); color: var(--mut); vertical-align: middle; }
+  .badge:empty { display: none; }
+  #code { flex: 1; min-width: 0; height: 34px; padding: 0 10px; border-radius: 8px; border: 0; background: var(--field); color: var(--ink); font-size: 16px; }
+  #log { max-height: 220px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; font-size: 12px; }
 </style>
 </head>
 <body>
@@ -62,9 +68,18 @@
   </div>
   <p><button id="kbd">&#9000; Keyboard</button></p>
 
-  <h2>Connection</h2>
+  <h2>Connection <span id="route-badge" class="badge"></span></h2>
   <p id="status">Not connected</p>
-  <p id="how" class="mut">Pairing over the internet isn't built yet. For now the client works only when your own host serves it on a local port, as below.</p>
+  <p id="route" class="mut"></p>
+  <div id="pair" class="hide">
+    <p id="how" class="mut">Start <code>rb-host</code> on your machine (see below). It prints a QR code and a code like <code>42-maple-otter</code>. Scan the QR code with this device, or type the code here.</p>
+    <div class="nav">
+      <input id="code" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="Pairing code" aria-label="Pairing code">
+      <button id="pair-go" class="plain">Pair</button>
+    </div>
+  </div>
+  <p><button id="unpair" class="plain hide">Forget this host</button></p>
+  <details id="conn-log" class="hide"><summary class="mut">Connection log</summary><pre id="log"></pre></details>
 
   <h2>Settings</h2>
   <label><input type="checkbox" id="cmd-ctrl"> Command key acts as Ctrl (Mac)</label>
@@ -80,18 +95,18 @@
 <pre>git clone https://github.com/calumsbaird/remote-browser
 cd remote-browser
 rustup target add wasm32-unknown-unknown
-cargo install wasm-bindgen-cli --version 0.2.100
+cargo install wasm-bindgen-cli --version 0.2.130
 ./scripts/build-client.sh
 cargo run --release -p rb-host</pre>
-  <p>Open the address it prints on the same machine. It serves on 127.0.0.1 only, and the token in the address is what lets you in.</p>
+  <p>It prints a QR code and a pairing code. Scan the QR code with your phone, or enter the code on this page, from any device and any network. On the host machine itself you can also open the local address it prints (127.0.0.1 only, with a token).</p>
+  <p class="mut"><code>rb-host --unpair</code> forgets every paired device. <code>rb-host --help</code> lists the options.</p>
 
-  <h2>How pairing will work</h2>
+  <h2>How pairing works</h2>
   <ul>
-    <li>A new device pairs once with a short code or a one-time link, then the two ends pin each other's keys. No accounts.</li>
-    <li>A session starts at once through a connection manager on your own domain, then moves to the fastest path the network allows, with no pause.</li>
+    <li>A new device pairs once with a short code or the link in the QR code, then the two ends pin each other's keys. No accounts. After that this page reconnects by itself.</li>
+    <li>A session starts at once through a relay on the connection manager (HP2P), then moves to the fastest path the network allows, with no pause: direct on the same network, direct through the routers, or a TURN relay. The panel shows which one is in use.</li>
     <li>Every byte is encrypted end to end, whatever path it takes. Relays see only ciphertext.</li>
   </ul>
-  <p class="mut">None of this is live yet. It comes with the HP2P networking library.</p>
 
   <h2>How it works</h2>
   <ul>
@@ -105,9 +120,9 @@ cargo run --release -p rb-host</pre>
 </aside>
 
 <script type="module">
-  import init, { start } from "./pkg/rb_client.js";
+  import init, { boot } from "./pkg/rb_client.js";
   await init();
-  start();
+  boot();
 </script>
 </body>
 </html>

@@ -1,9 +1,11 @@
-//! How the client reaches the host. Today a WebSocket on the host's local port;
-//! HP2P will be another implementation of [`Transport`].
-use std::cell::RefCell;
+//! How the client reaches the host: a WebSocket when the host serves this page on its local
+//! port, or HP2P (pair with a code, then peer to peer from anywhere).
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
 use rb_proto::{ToClient, ToHost};
+use tokio::sync::mpsc;
 use wasm_bindgen::prelude::*;
 use web_sys::{BinaryType, MessageEvent, WebSocket};
 
@@ -96,5 +98,255 @@ impl Transport for WsTransport {
                 let _ = ws.send_with_u8_array(&rb_proto::encode(msg));
             }
         }
+    }
+}
+
+impl Transport for Hp2pTransport {
+    fn send(&self, msg: &ToHost) {
+        if let Some(tx) = self.out.borrow().as_ref() {
+            let _ = tx.send(rb_proto::frame(msg));
+        }
+    }
+}
+
+/// How to start an HP2P link.
+pub enum Start {
+    /// Pair with the code the host shows (`42-maple-otter`).
+    Code(String),
+    /// Reconnect with a pairing saved earlier (the JSON from [`Info::Paired`]).
+    Saved(String),
+}
+
+/// What the HP2P link reports besides messages.
+pub enum Info {
+    /// Paired: keep this JSON (it holds this device's key for the pair) to reconnect later.
+    Paired(String),
+    /// Pairing with the code failed. The link has stopped; ask for a new code.
+    PairFailed(String),
+    /// The route carrying the session now.
+    Route(Route),
+    /// A line for the connection log.
+    Log(String),
+}
+
+/// The path a session is on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Route {
+    /// HP2P's name for it: relay-websocket, relay-polling, webrtc, iroh-direct-udp, none.
+    pub name: String,
+    /// Short label: "relay", "direct", "LAN", "TURN".
+    pub short: &'static str,
+    /// A sentence for the panel.
+    pub long: String,
+    pub rtt_ms: Option<f64>,
+}
+
+impl Route {
+    fn of(s: &hp2p::Session) -> Route {
+        let (name, rtt) = s.current_route();
+        let rtt_ms = rtt.map(|d| d.as_secs_f64() * 1000.0);
+        let (short, long) = match name.as_str() {
+            "relay-websocket" => ("relay", "through the relay (a WebSocket to the connection manager)".to_string()),
+            "relay-polling" => ("relay", "through the relay (HTTPS polling: this network blocks WebSockets)".to_string()),
+            "iroh-direct-udp" => ("direct", "direct over UDP".to_string()),
+            "webrtc" => {
+                // "local host, remote srflx candidate": which kinds of address carry it.
+                let detail = s.report().routes.iter().find(|r| r.route == "webrtc").and_then(|r| r.reason.clone()).unwrap_or_default();
+                if detail.contains("relay") {
+                    ("TURN", "over WebRTC through a TURN relay (no direct path worked)".to_string())
+                } else if detail.starts_with("local host, remote host") {
+                    ("LAN", "over WebRTC, direct on the same network".to_string())
+                } else {
+                    ("direct", "over WebRTC, direct (through the routers' public addresses)".to_string())
+                }
+            }
+            _ => ("…", "connecting".to_string()),
+        };
+        Route { name, short, long, rtt_ms }
+    }
+}
+
+/// A link to the host over HP2P. Pairs or reconnects, then keeps reconnecting until stopped.
+pub struct Hp2pTransport {
+    worker: String,
+    out: RefCell<Option<mpsc::UnboundedSender<Vec<u8>>>>,
+    session: RefCell<Option<Rc<hp2p::Session>>>,
+    stopped: Cell<bool>,
+    on_msg: Box<dyn Fn(ToClient)>,
+    on_state: Box<dyn Fn(LinkState)>,
+    on_info: Box<dyn Fn(Info)>,
+}
+
+impl Hp2pTransport {
+    pub fn start(
+        worker: String,
+        how: Start,
+        on_msg: impl Fn(ToClient) + 'static,
+        on_state: impl Fn(LinkState) + 'static,
+        on_info: impl Fn(Info) + 'static,
+    ) -> Rc<Self> {
+        let t = Rc::new(Hp2pTransport {
+            worker,
+            out: RefCell::new(None),
+            session: RefCell::new(None),
+            stopped: Cell::new(false),
+            on_msg: Box::new(on_msg),
+            on_state: Box::new(on_state),
+            on_info: Box::new(on_info),
+        });
+        wasm_bindgen_futures::spawn_local(t.clone().run(how));
+        t
+    }
+
+    /// Close the session and stop reconnecting.
+    pub fn stop(&self) {
+        self.stopped.set(true);
+        self.out.borrow_mut().take();
+        if let Some(s) = self.session.borrow_mut().take() {
+            s.conn.close(0u32.into(), b"bye");
+        }
+    }
+
+    /// Close the session now (the page is going away), so the host frees it at once.
+    pub fn close_now(&self) {
+        if let Some(s) = self.session.borrow().as_ref() {
+            s.conn.close(0u32.into(), b"bye");
+        }
+    }
+
+    fn log(&self, s: impl Into<String>) {
+        (self.on_info)(Info::Log(s.into()));
+    }
+
+    fn report(&self, code: &str, fallback: &'static str, e: &anyhow::Error) {
+        let stage = hp2p::errors::stage_of(e, fallback);
+        hp2p::errors::spawn_report(&self.worker, hp2p::errors::ErrorReport::new(code, "rb-client", stage, e));
+    }
+
+    async fn run(self: Rc<Self>, how: Start) {
+        let (mut code, mut record) = match how {
+            Start::Code(c) => (Some(c), None),
+            Start::Saved(r) => (None, serde_json::from_str::<hp2p::PairRecord>(&r).ok()),
+        };
+        let mut backoff = Duration::from_millis(500);
+        let mut failures = 0u32;
+        loop {
+            if self.stopped.get() {
+                return;
+            }
+            (self.on_state)(LinkState::Connecting);
+            let opts = hp2p::Options::new(self.worker.clone());
+            let res = if let Some(c) = code.take() {
+                self.log(format!("pairing with code {c}"));
+                match hp2p::join(opts, &c).await {
+                    Ok(s) => {
+                        let rec = s.pair_record();
+                        (self.on_info)(Info::Paired(serde_json::to_string(&rec).unwrap_or_default()));
+                        record = Some(rec);
+                        Ok(s)
+                    }
+                    Err(e) => {
+                        self.report("pair.join", "pairing", &e);
+                        (self.on_state)(LinkState::Closed);
+                        (self.on_info)(Info::PairFailed(format!("{e:#}")));
+                        return;
+                    }
+                }
+            } else if let Some(rec) = &record {
+                // An empty Worker means the one the pair was made on.
+                hp2p::reconnect(hp2p::Options::new(String::new()), rec).await
+            } else {
+                (self.on_info)(Info::PairFailed("the saved pairing couldn't be read".into()));
+                return;
+            };
+            match res {
+                Ok(s) => {
+                    backoff = Duration::from_millis(500);
+                    failures = 0;
+                    if let Err(e) = self.clone().session(s).await {
+                        self.log(format!("session ended: {e:#}"));
+                    }
+                    (self.on_state)(LinkState::Closed);
+                }
+                Err(e) => {
+                    failures += 1;
+                    if failures == 3 {
+                        self.report("session.reconnect", "relay", &e);
+                    }
+                    self.log(format!("couldn't reach the host: {e:#}"));
+                    (self.on_state)(LinkState::Closed);
+                    hp2p::platform::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(8));
+                }
+            }
+        }
+    }
+
+    async fn session(self: Rc<Self>, s: hp2p::Session) -> anyhow::Result<()> {
+        let s = Rc::new(s);
+        *self.session.borrow_mut() = Some(s.clone());
+        let me = self.clone();
+        let ev = s.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            while let Some(e) = ev.next_event().await {
+                me.log(e);
+            }
+        });
+        let (mut send, mut recv) = s.open().await?;
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        *self.out.borrow_mut() = Some(tx);
+        (self.on_info)(Info::Route(Route::of(&s)));
+        (self.on_state)(LinkState::Open);
+
+        let write = async move {
+            while let Some(b) = rx.recv().await {
+                if send.write_all(&b).await.is_err() {
+                    break;
+                }
+            }
+        };
+        let me = self.clone();
+        let read = async move {
+            let mut len = [0u8; 4];
+            loop {
+                if recv.read_exact(&mut len).await.is_err() {
+                    break;
+                }
+                let n = u32::from_le_bytes(len) as usize;
+                let mut buf = vec![0u8; n];
+                if recv.read_exact(&mut buf).await.is_err() {
+                    break;
+                }
+                match rb_proto::decode::<ToClient>(&buf) {
+                    Ok(m) => (me.on_msg)(m),
+                    Err(err) => web_sys::console::warn_1(&format!("bad message from host: {err}").into()),
+                }
+            }
+        };
+        let me = self.clone();
+        let rs = s.clone();
+        let route = async move {
+            let mut last = None;
+            loop {
+                hp2p::platform::sleep(Duration::from_secs(1)).await;
+                let r = Route::of(&rs);
+                if last.as_ref() != Some(&r) {
+                    (me.on_info)(Info::Route(r.clone()));
+                    last = Some(r);
+                }
+            }
+        };
+        let cs = s.clone();
+        let closed = async move {
+            let _ = cs.conn.closed().await;
+        };
+        let all: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>> =
+            vec![Box::pin(write), Box::pin(read), Box::pin(route), Box::pin(closed)];
+        futures::future::select_all(all).await;
+        self.out.borrow_mut().take();
+        self.session.borrow_mut().take();
+        s.conn.close(0u32.into(), b"bye");
+        s.endpoint.close().await;
+        Ok(())
     }
 }

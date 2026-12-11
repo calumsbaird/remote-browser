@@ -154,6 +154,19 @@ pub fn decode<'a, T: Deserialize<'a>>(b: &'a [u8]) -> Result<T, postcard::Error>
     postcard::from_bytes(b)
 }
 
+/// Largest message a viewer may send on a stream transport (HP2P), as on the WebSocket.
+pub const MAX_FRAME: usize = 1 << 20;
+
+/// A message for a stream transport (HP2P): its length as a little-endian u32, then the
+/// message as [`encode`] makes it. A WebSocket keeps message boundaries itself and needs no frame.
+pub fn frame<T: Serialize>(m: &T) -> Vec<u8> {
+    let body = encode(m);
+    let mut out = Vec::with_capacity(4 + body.len());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
 /// The text a key press types on the host, if any.
 pub fn key_text(key: &str, mods: u8) -> Option<String> {
     if mods & (mods::CTRL | mods::META) != 0 {

@@ -2,7 +2,7 @@
 
 Your own browser, running on your own machine, that you can open from any device and that feels local.
 
-> **Status: early.** A first version runs on one machine over a local port: the host streams a Chrome tab to a web page and takes mouse, keyboard, touch and paste. Peer to peer networking, pairing and window streaming come next.
+> **Status: early.** The host streams a Chrome tab to a web page and takes mouse, keyboard, touch and paste, over a local port or from anywhere through HP2P pairing. Window streaming comes next.
 
 ## What it is
 
@@ -15,7 +15,7 @@ remote-browser runs a normal browser on a Linux machine you control. You use it 
 - **Pair with a short code or a link.** A new device pairs once with a short code, a one-time link or a QR code, then the two ends pin each other's keys. No accounts.
 - **Open source and self-hostable.** It works on your own domain with no shared service carrying your sessions.
 
-Networking comes from [HP2P (Happy 2P Eyeballs)](https://github.com/calumsbaird/h2p), a separate library that other projects can use on their own.
+Networking comes from [HP2P (Happy 2P Eyeballs)](https://github.com/calumsbaird/hp2p), a separate library that other projects can use on their own.
 
 ## Try it
 
@@ -36,16 +36,18 @@ It runs as a normal headful browser with its own persistent profile (`--profile`
 
 ```sh
 rustup target add wasm32-unknown-unknown
-cargo install wasm-bindgen-cli --version 0.2.100
+cargo install wasm-bindgen-cli --version 0.2.130
 ./scripts/build-client.sh          # web client: Rust compiled to WebAssembly
-cargo run --release -p rb-host     # prints http://127.0.0.1:8080/#t=<token>
+cargo run --release -p rb-host     # prints a QR code, a pairing code and http://127.0.0.1:8080/#t=<token>
 ```
 
-Open the printed address. It serves on 127.0.0.1 only; the token in the address is needed to connect. `rb-host --help` lists the options.
+From another device, scan the QR code, or open [browser.csbaird.com](https://browser.csbaird.com) and enter the pairing code (like `42-maple-otter`). The two ends then pin each other's keys, and that device reconnects by itself from then on. The panel shows the route in use (relay, direct, LAN or TURN) and its round trip. Pairing goes through the HP2P connection manager at `hp2p.csbaird.com` (`--worker` changes it); `--no-pair` keeps the saved pairings without offering a new code, `--no-hp2p` turns HP2P off, and `rb-host --unpair` forgets every paired device.
+
+On the host machine itself you can also open the printed local address. It serves on 127.0.0.1 only; the token in the address is needed to connect. `rb-host --help` lists the options.
 
 The page is full screen. The round button, which you can drag anywhere, opens a panel with the address bar, connection status, settings and docs.
 
-`site/` deploys the same client as a static site on Cloudflare. Until pairing exists it only shows the docs, since there is no host behind it.
+`site/` deploys the same client as a static site on Cloudflare, which is what the pairing link opens. A page built locally can use another connection manager with `?worker=https://…`.
 
 ## Intent
 

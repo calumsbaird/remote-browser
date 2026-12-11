@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="description" content="Your own browser, running on your own machine, that you can pick up from any device and that feels local.">
+<title>remote-browser</title>
+<style>
+  :root { color-scheme: light dark; --bg: light-dark(#fff, #161616); --ink: light-dark(#111, #eee); --mut: light-dark(#666, #9a9a9a); --line: light-dark(#e2e2e2, #2e2e2e); --field: light-dark(#f1f1f1, #262626); --acc: light-dark(#e4002b, #ff3b55); }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1e1e1e; font: 15px/1.5 system-ui, sans-serif; }
+  #screen { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; background: #fff; }
+  /* The mirrored page. Sandboxed without scripts: nothing from the page runs here. */
+  #mirror { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; display: none; background: #fff; }
+  #mirror.on { display: block; }
+  #keys { position: fixed; left: 0; top: 0; width: 1px; height: 1px; opacity: 0; border: 0; padding: 0; }
+
+  /* The one control on the page: drag it anywhere, tap it for the panel. */
+  #handle { position: fixed; right: 16px; bottom: 16px; z-index: 3; width: 44px; height: 44px; border-radius: 50%; border: 0;
+    background: #111; color: #fff; box-shadow: 0 2px 10px rgba(0,0,0,.35); cursor: grab; touch-action: none; display: grid; place-items: center; font-size: 20px; }
+  #handle:active { cursor: grabbing; }
+  #handle .dot { position: absolute; right: 3px; top: 3px; width: 10px; height: 10px; border-radius: 50%; background: #888; border: 2px solid #111; }
+  #handle[data-link="open"] .dot { background: #2fbf5b; }
+  #handle[data-link="open"][data-route="relay"] .dot, #handle[data-link="open"][data-route="TURN"] .dot { background: #3d8bfd; }
+  #handle[data-link="connecting"] .dot, #handle[data-link="closed"] .dot { background: #f0a020; }
+
+  #panel { position: fixed; top: 0; right: 0; bottom: 0; z-index: 2; width: min(380px, 100vw); background: var(--bg); color: var(--ink);
+    box-shadow: -4px 0 24px rgba(0,0,0,.25); transform: translateX(105%); transition: transform .2s ease; overflow-y: auto; padding: 16px 18px 80px; }
+  #panel.open { transform: none; }
+  #panel h1 { font-size: 22px; margin: 0 0 2px; }
+  #panel h2 { font-size: 15px; margin: 22px 0 6px; padding-top: 14px; border-top: 1px solid var(--line); }
+  #panel p, #panel li { color: var(--ink); margin: 6px 0; }
+  #panel ul, #panel ol { padding-left: 20px; margin: 6px 0; }
+  #panel .mut { color: var(--mut); }
+  #panel code, #panel pre { background: var(--field); border-radius: 6px; font-size: 13px; }
+  #panel code { padding: 1px 4px; }
+  #panel pre { padding: 8px 10px; overflow-x: auto; }
+  #panel a { color: var(--acc); }
+  .nav { display: flex; gap: 6px; }
+  .nav button, #kbd, .plain { background: var(--field); color: var(--ink); border: 0; border-radius: 8px; height: 34px; min-width: 36px; font-size: 16px; cursor: pointer; }
+  #url { flex: 1; min-width: 0; height: 34px; padding: 0 10px; border-radius: 8px; border: 0; background: var(--field); color: var(--ink); font-size: 14px; }
+  #status { font-weight: 600; }
+  .plain { padding: 0 12px; font-size: 14px !important; }
+  label { display: flex; gap: 8px; align-items: center; margin: 6px 0; }
+  .hide { display: none !important; }
+  .badge { font-size: 12px; font-weight: 600; padding: 1px 7px; border-radius: 10px; background: var(--field); color: var(--mut); vertical-align: middle; }
+  .badge:empty { display: none; }
+  #code { flex: 1; min-width: 0; height: 34px; padding: 0 10px; border-radius: 8px; border: 0; background: var(--field); color: var(--ink); font-size: 16px; }
+  #log { max-height: 220px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; font-size: 12px; }
+</style>
+</head>
+<body>
+<canvas id="screen"></canvas>
+<iframe id="mirror" title="Page" sandbox="allow-same-origin" referrerpolicy="no-referrer" srcdoc="<!doctype html><html><head><meta http-equiv=&quot;Content-Security-Policy&quot; content=&quot;default-src &#39;none&#39;; img-src blob: data:; style-src &#39;unsafe-inline&#39; blob:; font-src blob: data:; media-src &#39;none&#39;; frame-src &#39;none&#39;; object-src &#39;none&#39;; form-action &#39;none&#39;; base-uri &#39;none&#39;&quot;></head><body></body></html>"></iframe>
+<input id="keys" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="Keyboard input">
+
+<button id="handle" title="Options (drag to move)" aria-label="Options" aria-controls="panel" aria-expanded="false">&#9776;<span class="dot"></span></button>
+
+<aside id="panel" aria-label="Options">
+  <h1>remote-browser</h1>
+  <p class="mut">Your own browser, running on your own machine, that you can pick up from any device and that feels local.</p>
+
+  <div class="nav">
+    <button id="back" title="Back" aria-label="Back">&#8592;</button>
+    <button id="forward" title="Forward" aria-label="Forward">&#8594;</button>
+    <button id="reload" title="Reload" aria-label="Reload">&#8635;</button>
+    <input id="url" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="Search or enter address" aria-label="Address">
+  </div>
+  <p><button id="kbd">&#9000; Keyboard</button></p>
+
+  <h2>Connection <span id="route-badge" class="badge"></span></h2>
+  <p id="status">Not connected</p>
+  <p id="route" class="mut"></p>
+  <div id="pair" class="hide">
+    <p id="how" class="mut">Start <code>rb-host</code> on your machine (see below). It prints a QR code and a code like <code>42-maple-otter</code>. Scan the QR code with this device, or type the code here.</p>
+    <div class="nav">
+      <input id="code" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="Pairing code" aria-label="Pairing code">
+      <button id="pair-go" class="plain">Pair</button>
+    </div>
+  </div>
+  <p><button id="unpair" class="plain hide">Forget this host</button></p>
+  <details id="conn-log" class="hide"><summary class="mut">Connection log</summary><pre id="log"></pre></details>
+
+  <h2>Settings</h2>
+  <label><input type="checkbox" id="cmd-ctrl"> Command key acts as Ctrl (Mac)</label>
+  <label><input type="checkbox" id="mirror-on"> Mirror the page instead of streaming images (experimental)</label>
+  <p><button id="reset-handle" class="plain">Put the options button back in the corner</button></p>
+
+  <h2>What it is</h2>
+  <p>Browsers are tied to a device. Logins, tabs and settings live on each machine, so you sign in again everywhere and your credentials spread. Every phone and laptop also runs every site's code.</p>
+  <p>remote-browser keeps one browser on a machine you control. You log in once, open it from a web page on any device, and the sites run on your machine, not on the device in your hand.</p>
+
+  <h2>Run a host</h2>
+  <p>On a Linux machine with Rust, Chrome or Chromium, and ideally Xvfb:</p>
+<pre>git clone https://github.com/calumsbaird/remote-browser
+cd remote-browser
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130
+./scripts/build-client.sh
+cargo run --release -p rb-host</pre>
+  <p>It prints a QR code and a pairing code. Scan the QR code with your phone, or enter the code on this page, from any device and any network. On the host machine itself you can also open the local address it prints (127.0.0.1 only, with a token).</p>
+  <p class="mut"><code>rb-host --unpair</code> forgets every paired device. <code>rb-host --help</code> lists the options.</p>
+
+  <h2>How pairing works</h2>
+  <ul>
+    <li>A new device pairs once with a short code or the link in the QR code, then the two ends pin each other's keys. No accounts. After that this page reconnects by itself.</li>
+    <li>A session starts at once through a relay on the connection manager (HP2P), then moves to the fastest path the network allows, with no pause: direct on the same network, direct through the routers, or a TURN relay. The panel shows which one is in use.</li>
+    <li>Every byte is encrypted end to end, whatever path it takes. Relays see only ciphertext.</li>
+  </ul>
+
+  <h2>How it works</h2>
+  <ul>
+    <li>The browser runs on the host. This page shows the result and sends your input.</li>
+    <li>By default the host streams the page as images.</li>
+    <li>With mirroring on, the host sends the page's structure and styles instead, and this page rebuilds it locally, so text is sharp and scrolling is instant. None of the site's code runs here and nothing loads from the site: images and fonts come from your host. Video, canvas and embedded frames switch back to images while they are on screen.</li>
+  </ul>
+
+  <h2>Open source</h2>
+  <p>Code at <a href="https://github.com/calumsbaird/remote-browser">github.com/calumsbaird/remote-browser</a>, under MIT or Apache-2.0.</p>
+</aside>
+
+<script type="module">
+  import init, { boot } from "./pkg/rb_client.js";
+  await init();
+  boot();
+</script>
+</body>
+</html>

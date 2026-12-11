@@ -1,4 +1,7 @@
 //! A small Chrome DevTools Protocol client: commands with replies, and events.
+//!
+//! It runs over a pipe to a browser the host started (`--remote-debugging-pipe`, so no
+//! port is open), or over a WebSocket to one that is already running.
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -6,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{anyhow, Context, Result};
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -36,9 +40,6 @@ impl Cdp {
             .with_context(|| format!("connecting to DevTools at {url}"))?;
         let (mut sink, mut stream) = ws.split();
         let (out, mut out_rx) = mpsc::unbounded_channel::<String>();
-        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-        let pending: Pending = Default::default();
-
         tokio::spawn(async move {
             while let Some(s) = out_rx.recv().await {
                 if sink.send(Message::text(s)).await.is_err() {
@@ -46,7 +47,7 @@ impl Cdp {
                 }
             }
         });
-        let p = pending.clone();
+        let (in_tx, in_rx) = mpsc::unbounded_channel::<String>();
         tokio::spawn(async move {
             while let Some(Ok(msg)) = stream.next().await {
                 let text = match msg {
@@ -55,6 +56,57 @@ impl Cdp {
                     Message::Close(_) => break,
                     _ => continue,
                 };
+                if in_tx.send(text).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Self::start(out, in_rx))
+    }
+
+    /// Talk to a browser over the pipe pair of `--remote-debugging-pipe`: JSON messages, each ended by a NUL byte.
+    pub fn over_pipe(
+        from_browser: impl AsyncRead + Unpin + Send + 'static,
+        mut to_browser: impl AsyncWrite + Unpin + Send + 'static,
+    ) -> (Cdp, mpsc::UnboundedReceiver<Event>) {
+        let (out, mut out_rx) = mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            while let Some(s) = out_rx.recv().await {
+                let mut b = s.into_bytes();
+                b.push(0);
+                if to_browser.write_all(&b).await.is_err() || to_browser.flush().await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (in_tx, in_rx) = mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            let mut r = BufReader::with_capacity(1 << 20, from_browser);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match r.read_until(0, &mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if buf.last() == Some(&0) {
+                            buf.pop();
+                        }
+                        if in_tx.send(String::from_utf8_lossy(&buf).into_owned()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Self::start(out, in_rx)
+    }
+
+    fn start(out: mpsc::UnboundedSender<String>, mut incoming: mpsc::UnboundedReceiver<String>) -> (Cdp, mpsc::UnboundedReceiver<Event>) {
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let pending: Pending = Default::default();
+        let p = pending.clone();
+        tokio::spawn(async move {
+            while let Some(text) = incoming.recv().await {
                 let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
                 if let Some(id) = v.get("id").and_then(Value::as_u64) {
                     if let Some(tx) = p.lock().unwrap().remove(&id) {
@@ -80,7 +132,7 @@ impl Cdp {
                 let _ = tx.send(Err(anyhow!("DevTools connection closed")));
             }
         });
-        Ok((Cdp { out, pending, next: Arc::new(AtomicU64::new(1)) }, ev_rx))
+        (Cdp { out, pending, next: Arc::new(AtomicU64::new(1)) }, ev_rx)
     }
 
     /// Send a command and wait for its reply.

@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
-use rb_host::{cdp::Cdp, driver, launch, server};
+use rb_host::{cdp::Cdp, display::Mode, driver, launch, server};
 use tracing::{info, warn};
 
 const HELP: &str = "\
@@ -14,12 +14,19 @@ OPTIONS:
   --listen ADDR      Address to serve on [default: 127.0.0.1:8080]
   --browser PATH     Chrome or Chromium to run [default: first found on PATH]
   --profile DIR      Browser profile folder [default: ~/.local/share/remote-browser/profile]
-  --headless         Run the browser headless instead of on its own display
+  --display MODE     Where the browser draws: auto, wayland, xvfb or headless [default: auto]
+                     auto picks a private Wayland display on the GPU, then Xvfb,
+                     then Wayland in software, then headless
+  --headless         Same as --display headless
   --cdp URL          Use a browser that is already running (its ws://... DevTools URL)
   --client DIR       Web client folder [default: the client/web folder next to the host]
   --quality N        JPEG quality, 1-100 [default: 70]
   --token TOKEN      Access token for viewers [default: random]
   -h, --help         Show this help
+
+NEEDS:
+  sway for a Wayland display (with a GPU under /dev/dri for hardware rendering),
+  or Xvfb for an X display. Either keeps the browser off your desktop.
 
 ENVIRONMENT:
   RB_NO_SANDBOX=1    Pass --no-sandbox to the browser (only where the sandbox cannot run)
@@ -30,7 +37,7 @@ struct Args {
     listen: SocketAddr,
     browser: Option<PathBuf>,
     profile: PathBuf,
-    headless: bool,
+    display: Mode,
     cdp: Option<String>,
     client: PathBuf,
     quality: u8,
@@ -44,7 +51,7 @@ fn parse() -> Result<Args> {
         listen: "127.0.0.1:8080".parse()?,
         browser: None,
         profile: data.join("remote-browser/profile"),
-        headless: false,
+        display: Mode::Auto,
         cdp: None,
         client: PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../client/web")),
         quality: 70,
@@ -57,7 +64,8 @@ fn parse() -> Result<Args> {
             "--listen" => a.listen = val()?.parse().context("--listen")?,
             "--browser" => a.browser = Some(val()?.into()),
             "--profile" => a.profile = val()?.into(),
-            "--headless" => a.headless = true,
+            "--headless" => a.display = Mode::Headless,
+            "--display" => a.display = val()?.parse()?,
             "--cdp" => a.cdp = Some(val()?),
             "--client" => a.client = val()?.into(),
             "--quality" => a.quality = val()?.parse::<u8>().context("--quality")?.clamp(1, 100),
@@ -79,6 +87,19 @@ fn random_token() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// Wait for any signal that asks us to stop, so the browser and its display stop with us.
+async fn stop_signal() -> &'static str {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+    let mut hup = signal(SignalKind::hangup()).expect("SIGHUP handler");
+    let mut int = signal(SignalKind::interrupt()).expect("SIGINT handler");
+    tokio::select! {
+        _ = term.recv() => "SIGTERM",
+        _ = hup.recv() => "SIGHUP",
+        _ = int.recv() => "SIGINT",
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -89,24 +110,27 @@ async fn main() -> Result<()> {
         warn!("no web client at {}; build it with scripts/build-client.sh", args.client.display());
     }
 
-    // Keep the browser (and its display) alive until we exit.
-    let (devtools, _running) = match &args.cdp {
-        Some(url) => (url.clone(), None),
+    // Keep the browser (and its display) alive until we exit; dropping it stops them.
+    let (running, cdp, events) = match &args.cdp {
+        Some(url) => {
+            let (cdp, events) = Cdp::connect(url).await?;
+            (None, cdp, events)
+        }
         None => {
-            let r = launch::launch(&launch::Launch {
+            let (r, cdp, events) = launch::launch(&launch::Launch {
                 browser: args.browser.clone(),
                 profile: args.profile.clone(),
-                headless: args.headless,
-                width: 1920,
-                height: 1080,
+                display: args.display,
+                width: 1280,
+                height: 800,
             })
             .await?;
-            (r.devtools_url.clone(), Some(r))
+            (Some(r), cdp, events)
         }
     };
-    let (cdp, events) = Cdp::connect(&devtools).await?;
+    let output = running.as_ref().and_then(|r| r.compositor());
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(256);
-    let drive = driver::run(cdp, events, cmd_rx, driver::Options { jpeg_quality: args.quality });
+    let drive = driver::run(cdp, events, cmd_rx, driver::Options { jpeg_quality: args.quality, output });
 
     let token = args.token.clone().unwrap_or_else(random_token);
     let listener = tokio::net::TcpListener::bind(args.listen).await.with_context(|| format!("listening on {}", args.listen))?;
@@ -122,7 +146,8 @@ async fn main() -> Result<()> {
     tokio::select! {
         r = drive => r.context("browser driver stopped")?,
         r = serve => r.context("server stopped")?,
-        _ = tokio::signal::ctrl_c() => info!("stopping"),
+        s = stop_signal() => info!("{s}: stopping"),
     }
+    drop(running);
     Ok(())
 }

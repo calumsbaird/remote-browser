@@ -3,5 +3,6 @@ pub mod cdp;
 pub mod display;
 pub mod driver;
 pub mod launch;
+pub mod mirror;
 pub mod proc;
 pub mod server;

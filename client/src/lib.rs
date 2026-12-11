@@ -1,16 +1,18 @@
 //! remote-browser web client. All of it is Rust; the page only loads it and calls [`start`].
+mod mirror;
 mod transport;
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
+use mirror::MirrorView;
 use rb_proto::{Button, Key, Mouse, MouseKind, NavAction, ToClient, ToHost};
 use transport::{LinkState, Transport, WsTransport};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
     AddEventListenerOptions, Blob, BlobPropertyBag, CanvasRenderingContext2d, ClipboardEvent, Document, EventTarget,
-    HtmlCanvasElement, HtmlElement, HtmlInputElement, ImageBitmap, InputEvent, KeyboardEvent, MouseEvent,
+    HtmlCanvasElement, HtmlElement, HtmlIFrameElement, HtmlInputElement, ImageBitmap, InputEvent, KeyboardEvent, MouseEvent,
     PointerEvent, WheelEvent, Window,
 };
 
@@ -33,6 +35,41 @@ struct App {
     resize_timer: Cell<Option<i32>>,
     touch: Cell<Option<Touch>>,
     drag: Cell<Option<Drag>>,
+    /// The page rebuilt from the host's DOM, shown in place of the pixels where it can be.
+    mirror: RefCell<Option<Rc<MirrorView>>>,
+    /// The "Mirror the page" setting.
+    mirror_on: Cell<bool>,
+    /// Whether the mirror is on screen (the canvas is hidden).
+    showing_mirror: Cell<bool>,
+    /// While the mirror is shown, the last frame is not acked, so the host stops sending frames.
+    held_ack: Cell<Option<u32>>,
+}
+
+/// What the mirror needs from the app. Weak, so the two don't keep each other alive.
+struct MirrorSink(Weak<App>);
+
+impl mirror::Sink for MirrorSink {
+    fn send(&self, m: ToHost) {
+        if let Some(a) = self.0.upgrade() {
+            a.send(m);
+        }
+    }
+    fn mods(&self, e: &MouseEvent) -> u8 {
+        self.0.upgrade().map(|a| a.mods(e.alt_key(), e.ctrl_key(), e.meta_key(), e.shift_key())).unwrap_or(0)
+    }
+    fn focus_keys(&self) {
+        if let Some(a) = self.0.upgrade() {
+            if a.panel_open() {
+                a.set_panel(false);
+            }
+            let _ = a.keys.focus();
+        }
+    }
+    fn changed(&self) {
+        if let Some(a) = self.0.upgrade() {
+            a.update_surface();
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -58,7 +95,7 @@ fn el<T: JsCast>(doc: &Document, id: &str) -> Result<T, JsValue> {
     doc.get_element_by_id(id).ok_or_else(|| JsValue::from_str(&format!("#{id} missing")))?.dyn_into::<T>().map_err(|_| JsValue::from_str(&format!("#{id} has the wrong type")))
 }
 
-fn listen<E: JsCast + 'static>(target: &EventTarget, name: &str, passive: bool, f: impl FnMut(E) + 'static) {
+pub(crate) fn listen<E: JsCast + 'static>(target: &EventTarget, name: &str, passive: bool, f: impl FnMut(E) + 'static) {
     let mut f = f;
     let cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |e: web_sys::Event| f(e.unchecked_into::<E>()));
     let opts = AddEventListenerOptions::new();
@@ -67,8 +104,8 @@ fn listen<E: JsCast + 'static>(target: &EventTarget, name: &str, passive: bool, 
     cb.forget();
 }
 
-/// Start the client. Expects #screen (canvas), #keys and #url (inputs), #status, #how, #handle, #panel,
-/// #cmd-ctrl (checkbox) and #back, #forward, #reload, #kbd, #reset-handle buttons.
+/// Start the client. Expects #screen (canvas), #mirror (sandboxed iframe), #keys and #url (inputs), #status, #how,
+/// #handle, #panel, #cmd-ctrl and #mirror-on (checkboxes) and #back, #forward, #reload, #kbd, #reset-handle buttons.
 #[wasm_bindgen]
 pub fn start() -> Result<(), JsValue> {
     console_error_panic_hook::set_once();
@@ -93,7 +130,13 @@ pub fn start() -> Result<(), JsValue> {
         resize_timer: Cell::new(None),
         touch: Cell::new(None),
         drag: Cell::new(None),
+        mirror: RefCell::new(None),
+        mirror_on: Cell::new(false),
+        showing_mirror: Cell::new(false),
+        held_ack: Cell::new(None),
     });
+    let frame: HtmlIFrameElement = el(&doc, "mirror")?;
+    *app.mirror.borrow_mut() = Some(MirrorView::new(win.clone(), frame, Rc::new(MirrorSink(Rc::downgrade(&app)))));
 
     let loc = win.location();
     let token = loc.hash()?.trim_start_matches('#').split('&').find_map(|kv| kv.strip_prefix("t=").map(str::to_string)).unwrap_or_default();
@@ -158,6 +201,7 @@ impl App {
             me.fit_canvas();
             let (width, height, scale) = me.view();
             me.send(ToHost::Resize { width, height, scale });
+            me.update_surface();
         });
         let id = self.win.set_timeout_with_callback_and_timeout_and_arguments_0(f.unchecked_ref(), 150).ok();
         self.resize_timer.set(id);
@@ -176,6 +220,15 @@ impl App {
                 self.set_status("Connected to your host");
                 let (width, height, scale) = self.view();
                 self.send(ToHost::Hello { version: rb_proto::VERSION, width, height, scale });
+                // The host starts every viewer on pixels; ask again for the mirror.
+                self.held_ack.set(None);
+                if let Some(m) = self.mirror.borrow().as_ref() {
+                    m.reset();
+                }
+                self.update_surface();
+                if self.mirror_on.get() {
+                    self.send(ToHost::Mirror { on: true });
+                }
             }
         }
     }
@@ -190,8 +243,13 @@ impl App {
                         web_sys::console::warn_2(&"could not draw frame".into(), &e);
                     }
                     // Acking after drawing keeps at most one frame in flight, so a slow link
-                    // gets fewer, fresher frames instead of a queue.
-                    self.send(ToHost::FrameAck { seq });
+                    // gets fewer, fresher frames instead of a queue. While the mirror is shown
+                    // the ack waits, so no frames are sent that nobody sees.
+                    if self.showing_mirror.get() {
+                        self.held_ack.set(Some(seq));
+                    } else {
+                        self.send(ToHost::FrameAck { seq });
+                    }
                 });
             }
             ToClient::Page { url, title, .. } => {
@@ -200,10 +258,36 @@ impl App {
                 }
                 self.doc.set_title(if title.is_empty() { "remote-browser" } else { &title });
             }
+            ToClient::Mirror(m) => {
+                let view = self.mirror.borrow().clone();
+                if let Some(v) = view {
+                    v.handle(m);
+                }
+            }
             ToClient::Error { message } => {
                 self.set_status(&message);
                 web_sys::console::warn_1(&message.into());
             }
+        }
+    }
+
+    /// Show the mirror when it is on and usable, the pixels otherwise.
+    fn update_surface(&self) {
+        let (w, h, _) = self.view();
+        let usable = self.mirror_on.get() && self.mirror.borrow().as_ref().map(|m| m.usable(w as f32, h as f32)).unwrap_or(false);
+        if usable == self.showing_mirror.get() {
+            return;
+        }
+        self.showing_mirror.set(usable);
+        if let Some(f) = self.doc.get_element_by_id("mirror") {
+            let _ = f.class_list().toggle_with_force("on", usable);
+        }
+        if !usable {
+            // Back to pixels: let frames flow again, and ask for a fresh one now.
+            if let Some(seq) = self.held_ack.take() {
+                self.send(ToHost::FrameAck { seq });
+            }
+            self.send(ToHost::Refresh);
         }
     }
 
@@ -498,6 +582,25 @@ impl App {
             for p in ["left", "top", "right", "bottom"] {
                 let _ = st.remove_property(p);
             }
+        });
+
+        let mirror: HtmlInputElement = el(&self.doc, "mirror-on")?;
+        self.mirror_on.set(self.storage().and_then(|s| s.get_item("rb.mirror").ok().flatten()).as_deref() == Some("1"));
+        mirror.set_checked(self.mirror_on.get());
+        let a = self.clone();
+        let c = mirror.clone();
+        listen::<web_sys::Event>(mirror.as_ref(), "change", false, move |_| {
+            a.mirror_on.set(c.checked());
+            if let Some(s) = a.storage() {
+                let _ = s.set_item("rb.mirror", if c.checked() { "1" } else { "0" });
+            }
+            if !c.checked() {
+                if let Some(m) = a.mirror.borrow().as_ref() {
+                    m.reset();
+                }
+            }
+            a.send(ToHost::Mirror { on: c.checked() });
+            a.update_surface();
         });
 
         let cmd: HtmlInputElement = el(&self.doc, "cmd-ctrl")?;

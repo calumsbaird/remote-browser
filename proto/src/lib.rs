@@ -5,8 +5,10 @@
 //! byte transport (a local WebSocket today, HP2P later).
 use serde::{Deserialize, Serialize};
 
+pub mod mirror;
+
 /// Bump when a message changes shape.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 
 /// Keyboard and mouse modifier bits. The values match the Chrome DevTools Protocol.
 pub mod mods {
@@ -33,6 +35,8 @@ pub enum ToClient {
     /// The page the client is looking at changed.
     Page { url: String, title: String, tabs: u32 },
     Error { message: String },
+    /// Page mirroring, once the client has asked for it with [`ToHost::Mirror`].
+    Mirror(mirror::Mirror),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -47,6 +51,17 @@ pub enum ToHost {
     Text { text: String },
     Navigate { url: String },
     Go(NavAction),
+    /// Send a fresh frame now (the client is showing pixels again after the mirror).
+    Refresh,
+    /// Start or stop mirroring the page.
+    Mirror { on: bool },
+    /// A pointer event on a mirrored node. `ox`/`oy` is the offset in CSS pixels from
+    /// the node's top left corner; the host turns it into a position on the real page.
+    MirrorMouse { node: mirror::NodeId, ox: f32, oy: f32, mouse: Mouse },
+    /// The client scrolled the mirror; scroll the real page to match.
+    MirrorScroll { node: mirror::NodeId, x: f32, y: f32 },
+    /// Ask for a resource the page loaded (image, font, stylesheet).
+    MirrorFetch { url: String },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
@@ -186,6 +201,64 @@ mod tests {
         assert_eq!(decode::<ToClient>(&encode(&m)).unwrap(), m);
         let k = ToHost::Key(Key { down: true, key: "a".into(), code: "KeyA".into(), key_code: 65, mods: 0, repeat: false, text: Some("a".into()) });
         assert_eq!(decode::<ToHost>(&encode(&k)).unwrap(), k);
+    }
+
+    #[test]
+    fn mirror_roundtrip() {
+        use mirror::*;
+        let root = MNode::Element {
+            id: 1,
+            tag: "html".into(),
+            ns: Ns::Html,
+            attrs: vec![("lang".into(), "en".into())],
+            children: vec![MNode::Text { id: 2, text: "hi".into() }],
+            shadow: Some((3, vec![])),
+        };
+        let m = ToClient::Mirror(Mirror::Snapshot { doc: 1, url: "https://x.test/".into(), root });
+        assert_eq!(decode::<ToClient>(&encode(&m)).unwrap(), m);
+        let m = ToClient::Mirror(Mirror::Ops {
+            doc: 1,
+            ops: vec![
+                Op::Remove { id: 2 },
+                Op::Attr { id: 1, name: "class".into(), value: None },
+                Op::Scroll { id: VIEWPORT, x: 0.0, y: 10.5 },
+                Op::Holes(vec![Hole { id: 4, kind: HoleKind::Canvas, x: 1.0, y: 2.0, w: 3.0, h: 4.0 }]),
+            ],
+        });
+        assert_eq!(decode::<ToClient>(&encode(&m)).unwrap(), m);
+        let mouse = Mouse { kind: MouseKind::Down, x: 0.0, y: 0.0, button: Button::Left, buttons: 1, clicks: 1, mods: 0, dx: 0.0, dy: 0.0 };
+        let m = ToHost::MirrorMouse { node: 9, ox: 1.5, oy: 2.5, mouse };
+        assert_eq!(decode::<ToHost>(&encode(&m)).unwrap(), m);
+    }
+
+    /// The capture script hands the host JSON in serde's default shape for these
+    /// types. This pins that shape; host/tests/capture.test.mjs checks the script's side.
+    #[test]
+    fn capture_json_contract() {
+        use mirror::*;
+        let json = r#"{
+            "snapshot": { "url": "https://x.test/", "root": { "Element": { "id": 1, "tag": "html", "ns": "Html",
+                "attrs": [["lang", "en"]], "shadow": null, "children": [
+                    { "Element": { "id": 2, "tag": "svg", "ns": "Svg", "attrs": [], "shadow": null, "children": [] } },
+                    { "Element": { "id": 3, "tag": "x-card", "ns": "Html", "attrs": [], "shadow": [4, [{ "Text": { "id": 5, "text": "in shadow" } }]], "children": [] } }
+                ] } } },
+            "ops": [
+                { "Insert": { "parent": 1, "before": null, "node": { "Text": { "id": 6, "text": "x" } } } },
+                { "Insert": { "parent": 1, "before": 6, "node": { "Text": { "id": 7, "text": "y" } } } },
+                { "Remove": { "id": 6 } },
+                { "Attr": { "id": 1, "name": "class", "value": null } },
+                { "Attr": { "id": 1, "name": "lang", "value": "fr" } },
+                { "Text": { "id": 7, "text": "z" } },
+                { "Value": { "id": 3, "value": "abc", "checked": false } },
+                { "Scroll": { "id": 0, "x": 0, "y": 120.5 } },
+                { "Holes": [{ "id": 2, "kind": "Canvas", "x": 0, "y": 0, "w": 10, "h": 10 }] }
+            ]
+        }"#;
+        let b: Batch = serde_json::from_str(json).unwrap();
+        assert_eq!(b.ops.len(), 9);
+        assert_eq!(b.snapshot.unwrap().root.id(), 1);
+        let empty: Batch = serde_json::from_str(r#"{"snapshot": null}"#).unwrap();
+        assert!(empty.ops.is_empty());
     }
 
     #[test]

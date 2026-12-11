@@ -12,5 +12,11 @@ license = "MIT OR Apache-2.0"
 [profile.release]
 lto = true
 
-[profile.release.package.rb-client]
-opt-level = "s"
+
+# The web client: small over fast.
+[profile.web]
+inherits = "release"
+opt-level = "z"
+codegen-units = 1
+panic = "abort"
+strip = true

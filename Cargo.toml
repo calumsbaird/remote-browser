@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = ["proto", "host", "client"]
+default-members = ["proto", "host"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[profile.release]
+lto = true
+
+[profile.release.package.rb-client]
+opt-level = "s"

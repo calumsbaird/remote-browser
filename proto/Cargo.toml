@@ -1,0 +1,11 @@
+[package]
+name = "rb-proto"
+description = "Messages shared by the remote-browser host and web client"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
+postcard = { version = "1", default-features = false, features = ["alloc"] }

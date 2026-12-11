@@ -1,7 +1,7 @@
 {
   // Serves the web client as a static site on Cloudflare Workers.
   // Build first: ../scripts/build-client.sh. Deploy: npx wrangler deploy -c site/wrangler.jsonc
-  // .github/workflows/deploy-site.yml runs this on every merge to main.
+  // For a deploy by hand. CI deploys through the `deploy` branch instead: see site/deploy/README.md.
   "name": "remote-browser-site",
   "compatibility_date": "2026-12-01",
   // Change this to your own domain when you host your own copy.

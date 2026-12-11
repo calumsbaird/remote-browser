@@ -99,7 +99,7 @@ async fn mirrors_the_page_and_maps_input_back() {
     let url = mock_browser(log.clone()).await;
     let (cdp, events) = Cdp::connect(&url).await.unwrap();
     let (cmd_tx, cmd_rx) = mpsc::channel(64);
-    tokio::spawn(driver::run(cdp, events, cmd_rx, driver::Options { jpeg_quality: 70, output: None }));
+    tokio::spawn(driver::run(cdp, events, cmd_rx, driver::Options { jpeg_quality: 70, output: None, video: false }));
     let (tx, mut rx) = mpsc::channel(64);
     cmd_tx.send(Cmd::Connect { id: 1, tx }).await.unwrap();
     let msg = |msg| Cmd::Msg { id: 1, msg };

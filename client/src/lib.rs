@@ -15,6 +15,8 @@ use web_sys::{
     HtmlCanvasElement, HtmlElement, HtmlIFrameElement, HtmlInputElement, ImageBitmap, InputEvent, KeyboardEvent, MouseEvent,
     PointerEvent, WheelEvent, Window,
 };
+#[cfg(web_sys_unstable_apis)]
+use web_sys::{CodecState, EncodedVideoChunk, EncodedVideoChunkInit, EncodedVideoChunkType, VideoDecoder, VideoDecoderConfig, VideoDecoderInit, VideoFrame};
 
 struct App {
     win: Window,
@@ -43,6 +45,7 @@ struct App {
     showing_mirror: Cell<bool>,
     /// While the mirror is shown, the last frame is not acked, so the host stops sending frames.
     held_ack: Cell<Option<u32>>,
+    video: Video,
 }
 
 /// What the mirror needs from the app. Weak, so the two don't keep each other alive.
@@ -70,6 +73,19 @@ impl mirror::Sink for MirrorSink {
             a.update_surface();
         }
     }
+}
+
+/// The H.264 decoder for video from the host, made on the first key picture.
+#[derive(Default)]
+#[cfg_attr(not(web_sys_unstable_apis), allow(dead_code))]
+struct Video {
+    #[cfg(web_sys_unstable_apis)]
+    decoder: RefCell<Option<(VideoDecoder, String)>>,
+    /// Set after a decode error or a dropped picture, until the next key picture.
+    lost: Cell<bool>,
+    /// A key picture was asked for and has not come yet.
+    asked: Cell<bool>,
+    ts: Cell<f64>,
 }
 
 #[derive(Clone, Copy)]
@@ -134,6 +150,7 @@ pub fn start() -> Result<(), JsValue> {
         mirror_on: Cell::new(false),
         showing_mirror: Cell::new(false),
         held_ack: Cell::new(None),
+        video: Video::default(),
     });
     let frame: HtmlIFrameElement = el(&doc, "mirror")?;
     *app.mirror.borrow_mut() = Some(MirrorView::new(win.clone(), frame, Rc::new(MirrorSink(Rc::downgrade(&app)))));
@@ -219,7 +236,10 @@ impl App {
             LinkState::Open => {
                 self.set_status("Connected to your host");
                 let (width, height, scale) = self.view();
-                self.send(ToHost::Hello { version: rb_proto::VERSION, width, height, scale });
+                // A fresh connection starts at a key picture.
+                self.video.lost.set(true);
+                self.video.asked.set(true);
+                self.send(ToHost::Hello { version: rb_proto::VERSION, width, height, scale, video: self.can_video() });
                 // The host starts every viewer on pixels; ask again for the mirror.
                 self.held_ack.set(None);
                 if let Some(m) = self.mirror.borrow().as_ref() {
@@ -251,6 +271,10 @@ impl App {
                         self.send(ToHost::FrameAck { seq });
                     }
                 });
+            }
+            ToClient::Video { key, codec, width, height, data } => {
+                self.frame_size.set(Some((width as f64, height as f64)));
+                self.video_picture(key, codec, &data);
             }
             ToClient::Page { url, title, .. } => {
                 if self.doc.active_element().map(|e| e != *self.url.unchecked_ref::<web_sys::Element>()).unwrap_or(true) {
@@ -300,6 +324,100 @@ impl App {
         self.ctx.draw_image_with_image_bitmap_and_dw_and_dh(&bmp, 0.0, 0.0, self.canvas.width() as f64, self.canvas.height() as f64)?;
         bmp.close();
         Ok(())
+    }
+
+    /// Whether this browser can decode the host's video. WebCodecs needs a secure page
+    /// (https, or localhost); elsewhere the host sends JPEG frames.
+    fn can_video(&self) -> bool {
+        cfg!(web_sys_unstable_apis)
+            && self.win.is_secure_context()
+            && js_sys::Reflect::has(&self.win, &"VideoDecoder".into()).unwrap_or(false)
+    }
+
+    #[cfg(not(web_sys_unstable_apis))]
+    fn video_picture(self: &Rc<Self>, _key: bool, _codec: Option<String>, _data: &[u8]) {}
+
+    #[cfg(web_sys_unstable_apis)]
+    fn video_picture(self: &Rc<Self>, key: bool, codec: Option<String>, data: &[u8]) {
+        let v = &self.video;
+        if key {
+            let codec = codec.unwrap_or_else(|| "avc1.42c01f".into());
+            let fresh = match &*v.decoder.borrow() {
+                Some((d, c)) => *c != codec || d.state() == CodecState::Closed,
+                None => true,
+            };
+            if fresh {
+                match self.make_decoder(&codec) {
+                    Ok(d) => *v.decoder.borrow_mut() = Some((d, codec)),
+                    Err(e) => {
+                        web_sys::console::warn_2(&"could not start the video decoder".into(), &e);
+                        return;
+                    }
+                }
+            }
+            v.lost.set(false);
+            v.asked.set(false);
+        } else if v.lost.get() {
+            // Pictures after a gap do not decode on their own: wait for a key picture.
+            if !v.asked.replace(true) {
+                self.send(ToHost::NeedKeyframe);
+            }
+            return;
+        }
+        let ok = (|| -> Result<(), JsValue> {
+            let b = v.decoder.borrow();
+            let (d, _) = b.as_ref().ok_or("no decoder")?;
+            if d.state() != CodecState::Configured {
+                return Err("decoder closed".into());
+            }
+            let ts = v.ts.get() + 1.0;
+            v.ts.set(ts);
+            let kind = if key { EncodedVideoChunkType::Key } else { EncodedVideoChunkType::Delta };
+            let init = EncodedVideoChunkInit::new(&js_sys::Uint8Array::from(data), ts, kind);
+            d.decode(&EncodedVideoChunk::new(&init)?)
+        })();
+        if let Err(e) = ok {
+            web_sys::console::warn_2(&"could not decode video".into(), &e);
+            self.video_lost();
+        }
+    }
+
+    #[cfg(web_sys_unstable_apis)]
+    fn video_lost(&self) {
+        self.video.lost.set(true);
+        if !self.video.asked.replace(true) {
+            self.send(ToHost::NeedKeyframe);
+        }
+    }
+
+    #[cfg(web_sys_unstable_apis)]
+    fn make_decoder(self: &Rc<Self>, codec: &str) -> Result<VideoDecoder, JsValue> {
+        if let Some((old, _)) = self.video.decoder.borrow_mut().take() {
+            if old.state() != CodecState::Closed {
+                let _ = old.close();
+            }
+        }
+        let a = self.clone();
+        let output = Closure::<dyn FnMut(VideoFrame)>::new(move |f: VideoFrame| {
+            let (w, h) = (a.canvas.width() as f64, a.canvas.height() as f64);
+            if let Err(e) = a.ctx.draw_image_with_video_frame_and_dw_and_dh(&f, 0.0, 0.0, w, h) {
+                web_sys::console::warn_2(&"could not draw video".into(), &e);
+            }
+            f.close();
+        });
+        let b = self.clone();
+        let error = Closure::<dyn FnMut(JsValue)>::new(move |e: JsValue| {
+            web_sys::console::warn_2(&"video decoder error".into(), &e);
+            b.video_lost();
+        });
+        let d = VideoDecoder::new(&VideoDecoderInit::new(error.as_ref().unchecked_ref(), output.as_ref().unchecked_ref()))?;
+        // The decoder lives as long as the page, so its callbacks do too.
+        output.forget();
+        error.forget();
+        let cfg = VideoDecoderConfig::new(codec);
+        cfg.set_optimize_for_latency(true);
+        d.configure(&cfg)?;
+        Ok(d)
     }
 
     /// Canvas position to page position in CSS pixels.

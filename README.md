@@ -19,7 +19,7 @@ Networking comes from [HP2P (Happy 2P Eyeballs)](https://github.com/calumsbaird/
 
 ## Try it
 
-Needs Rust, Chrome or Chromium, and sway or Xvfb so the browser gets a display of its own:
+Needs Rust, Chrome or Chromium, and sway (with wf-recorder for video) or Xvfb so the browser gets a display of its own:
 
 | `--display` | What it uses |
 | --- | --- |
@@ -27,6 +27,8 @@ Needs Rust, Chrome or Chromium, and sway or Xvfb so the browser gets a display o
 | `wayland` | A private headless sway, on the GPU when `/dev/dri` has a render node. The browser window fills its output, and the output is resized to match your screen. |
 | `xvfb` | A private Xvfb display. |
 | `headless` | Chrome's own headless mode. Some sites treat it differently. |
+
+With `wf-recorder` installed, a Wayland display is streamed as H.264 video, encoded on the GPU (VAAPI) where it can be and in software otherwise, and decoded in the viewer with WebCodecs. Otherwise, or where the viewer cannot decode it (WebCodecs needs https or localhost), the page is sent as JPEG frames.
 
 The browser is a normal headful Chrome with its own persistent profile (`--profile`). The host drives it over a pipe, so no DevTools port is open, and stops it and its display when it exits.
 

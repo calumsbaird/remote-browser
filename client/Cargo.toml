@@ -23,6 +23,11 @@ features = [
   "CanvasRenderingContext2d", "ImageBitmap", "Blob", "BlobPropertyBag", "DomRect",
   "WebSocket", "BinaryType", "MessageEvent", "CloseEvent", "Event", "EventTarget",
   "MouseEvent", "PointerEvent", "WheelEvent", "KeyboardEvent", "InputEvent", "ClipboardEvent", "DataTransfer",
+  "VideoDecoder", "VideoDecoderInit", "VideoDecoderConfig", "VideoFrame", "EncodedVideoChunk", "EncodedVideoChunkInit",
+  "EncodedVideoChunkType", "CodecState",
   "Location", "Navigator", "HtmlIFrameElement", "Node", "NodeList", "Text", "ShadowRoot", "ShadowRootInit", "ShadowRootMode",
   "Url", "HtmlTextAreaElement", "HtmlSelectElement", "Performance", "console", "CssStyleDeclaration", "AddEventListenerOptions", "FocusOptions", "Storage", "DomTokenList",
 ]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(web_sys_unstable_apis)"] }

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 pub mod mirror;
 
 /// Bump when a message changes shape.
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 
 /// Keyboard and mouse modifier bits. The values match the Chrome DevTools Protocol.
 pub mod mods {
@@ -32,6 +32,17 @@ pub enum ToClient {
         #[serde(with = "serde_bytes")]
         jpeg: Vec<u8>,
     },
+    /// One picture of H.264 video (Annex-B, every NAL unit of the picture), sent instead of
+    /// [`ToClient::Frame`] when the client said it can decode video. `codec` is the WebCodecs
+    /// codec string, on key pictures. `width`/`height` are the page size in CSS pixels.
+    Video {
+        key: bool,
+        codec: Option<String>,
+        width: u32,
+        height: u32,
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+    },
     /// The page the client is looking at changed.
     Page { url: String, title: String, tabs: u32 },
     Error { message: String },
@@ -42,9 +53,12 @@ pub enum ToClient {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum ToHost {
     /// First message. Size is the client's view in CSS pixels; `scale` is its devicePixelRatio.
-    Hello { version: u16, width: u32, height: u32, scale: f32 },
+    /// `video` says the client can decode H.264 ([`ToClient::Video`]).
+    Hello { version: u16, width: u32, height: u32, scale: f32, video: bool },
     Resize { width: u32, height: u32, scale: f32 },
     FrameAck { seq: u32 },
+    /// The client lost its place in the video (a decode error, or it joined late): send a key picture.
+    NeedKeyframe,
     Mouse(Mouse),
     Key(Key),
     /// Insert text as if typed (paste, mobile keyboards, IME).

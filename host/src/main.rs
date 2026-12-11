@@ -21,12 +21,15 @@ OPTIONS:
   --cdp URL          Use a browser that is already running (its ws://... DevTools URL)
   --client DIR       Web client folder [default: the client/web folder next to the host]
   --quality N        JPEG quality, 1-100 [default: 70]
+  --no-video         Send JPEG frames even where H.264 video of the display is possible
   --token TOKEN      Access token for viewers [default: random]
   -h, --help         Show this help
 
 NEEDS:
   sway for a Wayland display (with a GPU under /dev/dri for hardware rendering),
   or Xvfb for an X display. Either keeps the browser off your desktop.
+  wf-recorder to stream the Wayland display as H.264 video (VAAPI on a GPU,
+  otherwise x264). Without it, or on Xvfb, the page is sent as JPEG frames.
 
 ENVIRONMENT:
   RB_NO_SANDBOX=1    Pass --no-sandbox to the browser (only where the sandbox cannot run)
@@ -41,6 +44,7 @@ struct Args {
     cdp: Option<String>,
     client: PathBuf,
     quality: u8,
+    video: bool,
     token: Option<String>,
 }
 
@@ -55,6 +59,7 @@ fn parse() -> Result<Args> {
         cdp: None,
         client: PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../client/web")),
         quality: 70,
+        video: true,
         token: None,
     };
     let mut it = std::env::args().skip(1);
@@ -70,6 +75,7 @@ fn parse() -> Result<Args> {
             "--client" => a.client = val()?.into(),
             "--quality" => a.quality = val()?.parse::<u8>().context("--quality")?.clamp(1, 100),
             "--token" => a.token = Some(val()?),
+            "--no-video" => a.video = false,
             "-h" | "--help" => {
                 print!("{HELP}");
                 std::process::exit(0);
@@ -130,7 +136,7 @@ async fn main() -> Result<()> {
     };
     let output = running.as_ref().and_then(|r| r.compositor());
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(256);
-    let drive = driver::run(cdp, events, cmd_rx, driver::Options { jpeg_quality: args.quality, output });
+    let drive = driver::run(cdp, events, cmd_rx, driver::Options { jpeg_quality: args.quality, output, video: args.video });
 
     let token = args.token.clone().unwrap_or_else(random_token);
     let listener = tokio::net::TcpListener::bind(args.listen).await.with_context(|| format!("listening on {}", args.listen))?;

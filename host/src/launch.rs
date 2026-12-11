@@ -92,20 +92,7 @@ pub async fn launch(l: &Launch) -> Result<(Running, Cdp, mpsc::UnboundedReceiver
     let (ev_r, ev_w) = std::io::pipe()?;
     let (child_in, child_out) = (cmd_r.as_raw_fd(), ev_w.as_raw_fd());
     proc::own(&mut cmd);
-    // SAFETY: only fcntl, dup2 and close, which are async-signal-safe.
-    unsafe {
-        cmd.pre_exec(move || {
-            // Move both ends above 3 and 4 first, so placing one cannot overwrite the other.
-            let a = libc::fcntl(child_in, libc::F_DUPFD, 10);
-            let b = libc::fcntl(child_out, libc::F_DUPFD, 10);
-            if a < 0 || b < 0 || libc::dup2(a, 3) < 0 || libc::dup2(b, 4) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            libc::close(a);
-            libc::close(b);
-            Ok(())
-        });
-    }
+    proc::map_fds(&mut cmd, vec![(child_in, 3), (child_out, 4)]);
     info!(browser = %browser.display(), display = running.display.name(), "starting the browser");
     running.children.push(cmd.spawn().with_context(|| format!("starting {}", browser.display()))?);
     drop((cmd_r, ev_w));

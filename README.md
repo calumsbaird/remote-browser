@@ -19,7 +19,7 @@ Networking comes from [HP2P (Happy 2P Eyeballs)](https://github.com/calumsbaird/
 
 ## Try it
 
-Needs Rust, Chrome or Chromium, and sway (with wf-recorder for video) or Xvfb so the browser gets a display of its own:
+Needs Rust, and sway (with wf-recorder for video) or Xvfb so the browser gets a display of its own:
 
 | `--display` | What it uses |
 | --- | --- |
@@ -30,7 +30,9 @@ Needs Rust, Chrome or Chromium, and sway (with wf-recorder for video) or Xvfb so
 
 With `wf-recorder` installed, a Wayland display is streamed as H.264 video, encoded on the GPU (VAAPI) where it can be and in software otherwise, and decoded in the viewer with WebCodecs. Otherwise, or where the viewer cannot decode it (WebCodecs needs https or localhost), the page is sent as JPEG frames.
 
-The browser is a normal headful Chrome with its own persistent profile (`--profile`). The host drives it over a pipe, so no DevTools port is open, and stops it and its display when it exits.
+The browser is the Chrome or Chromium installed on the machine. Where there is none, the host downloads Chrome for Testing into `~/.cache/remote-browser` on first run, as Puppeteer and Playwright do (`--no-download` turns that off).
+
+It runs as a normal headful browser with its own persistent profile (`--profile`), so logins stay between runs. It can't share your desktop Chrome's profile: Chrome no longer allows DevTools control of its default profile. The host drives it over a pipe, so no DevTools port is open, and stops it and its display when it exits.
 
 ```sh
 rustup target add wasm32-unknown-unknown

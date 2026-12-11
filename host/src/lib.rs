@@ -1,5 +1,6 @@
 //! remote-browser host library: the browser driver and the local transport.
 pub mod cdp;
+pub mod chrome;
 pub mod display;
 pub mod driver;
 pub mod launch;

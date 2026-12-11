@@ -42,6 +42,7 @@ async fn run(mode: Mode) -> serde_json::Value {
         browser: Some(fake_browser(&dir)),
         profile: dir.join("profile"),
         display: mode,
+        download: false,
         width: 800,
         height: 600,
     })
@@ -102,7 +103,7 @@ async fn wayland() {
 async fn browser_that_dies_is_reported() {
     let dir = std::env::temp_dir().join(format!("rb-launch-dies-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let l = Launch { browser: Some("/bin/false".into()), profile: dir.join("p"), display: Mode::Headless, width: 800, height: 600 };
+    let l = Launch { browser: Some("/bin/false".into()), profile: dir.join("p"), display: Mode::Headless, download: false, width: 800, height: 600 };
     let err = tokio::time::timeout(Duration::from_secs(10), launch(&l)).await.unwrap().err().unwrap();
     assert!(format!("{err:#}").contains("exited early"), "{err:#}");
     std::fs::remove_dir_all(&dir).unwrap();

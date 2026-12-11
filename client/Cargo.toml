@@ -4,6 +4,7 @@ description = "remote-browser web client, compiled to WebAssembly"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [lib]
 crate-type = ["cdylib", "rlib"]

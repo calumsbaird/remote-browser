@@ -45,4 +45,4 @@ See [INTENT.md](INTENT.md).
 
 ## Licence
 
-Not chosen yet. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).

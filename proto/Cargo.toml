@@ -4,6 +4,7 @@ description = "Messages shared by the remote-browser host and web client"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

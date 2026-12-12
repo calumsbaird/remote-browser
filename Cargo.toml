@@ -11,12 +11,12 @@ license = "MIT OR Apache-2.0"
 
 # HP2P, the peer to peer layer (github.com/calumsbaird/hp2p), pinned to one commit.
 [workspace.dependencies]
-hp2p = { git = "https://github.com/calumsbaird/hp2p", rev = "1491983c36e45a91a2375fe995a7316269326b7b" }
+hp2p = { git = "https://github.com/calumsbaird/hp2p", rev = "6b4044d4cd21a862f99b54afac4c6d7599698beb" }
 
 # HP2P needs its patched iroh (adds paths learned on a live connection); take it from the
 # same commit.
 [patch.crates-io]
-iroh = { git = "https://github.com/calumsbaird/hp2p", rev = "1491983c36e45a91a2375fe995a7316269326b7b" }
+iroh = { git = "https://github.com/calumsbaird/hp2p", rev = "6b4044d4cd21a862f99b54afac4c6d7599698beb" }
 
 [profile.release]
 lto = true

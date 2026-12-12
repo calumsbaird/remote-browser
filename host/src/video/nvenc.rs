@@ -46,7 +46,7 @@ struct Cuda {
     device_get: unsafe extern "C" fn(*mut c_int, c_int) -> c_int,
     ctx_create: unsafe extern "C" fn(*mut CuCtx, u32, c_int) -> c_int,
     ctx_destroy: unsafe extern "C" fn(CuCtx) -> c_int,
-    error_name: unsafe extern "C" fn(c_int, *mut *const i8) -> c_int,
+    error_name: unsafe extern "C" fn(c_int, *mut *const std::ffi::c_char) -> c_int,
     _lib: Library,
 }
 

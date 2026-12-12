@@ -31,9 +31,61 @@ struct WsQuery {
     t: Option<String>,
 }
 
-pub fn router(client_dir: PathBuf, token: String, cmds: mpsc::Sender<Cmd>) -> Router {
+/// Where the web client comes from.
+#[derive(Clone, Debug)]
+pub enum Client {
+    /// A folder, e.g. client/web in a checkout.
+    Dir(PathBuf),
+    /// The copy built into this binary.
+    Embedded,
+}
+
+mod embedded {
+    include!(concat!(env!("OUT_DIR"), "/client.rs"));
+}
+
+/// Whether the built-in copy of the client is whole (its WebAssembly was built before the host).
+pub fn embedded_client_complete() -> bool {
+    embedded::FILES.iter().any(|(n, _)| *n == "index.html") && embedded::FILES.iter().any(|(n, _)| n.ends_with(".wasm"))
+}
+
+pub fn router(client: Client, token: String, cmds: mpsc::Sender<Cmd>) -> Router {
     let state = AppState { token: Arc::new(token), cmds, next_id: Arc::new(AtomicU64::new(1)) };
-    Router::new().route("/ws", get(ws)).fallback_service(ServeDir::new(client_dir)).with_state(state)
+    let r = Router::new().route("/ws", get(ws));
+    let r = match client {
+        Client::Dir(dir) => r.fallback_service(ServeDir::new(dir)),
+        Client::Embedded => r.fallback(serve_embedded),
+    };
+    r.with_state(state)
+}
+
+async fn serve_embedded(uri: axum::http::Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    let path = if path.is_empty() || path.ends_with('/') { format!("{path}index.html") } else { path.to_string() };
+    let Some((_, body)) = embedded::FILES.iter().find(|(n, _)| *n == path && !n.starts_with('_')) else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    let kind = match path.rsplit('.').next().unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" => "text/javascript; charset=utf-8",
+        "wasm" => "application/wasm",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "ico" => "image/x-icon",
+        _ => "application/octet-stream",
+    };
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, kind),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (axum::http::header::REFERRER_POLICY, "no-referrer"),
+            (axum::http::header::CONTENT_SECURITY_POLICY, "frame-ancestors 'none'"),
+        ],
+        *body,
+    )
+        .into_response()
 }
 
 async fn ws(ws: WebSocketUpgrade, Query(q): Query<WsQuery>, State(st): State<AppState>) -> Response {

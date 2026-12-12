@@ -1,0 +1,57 @@
+# Host checks on every pull request and merge: the unit tests, and the reconnect test against
+# a local HP2P Worker (the hp2p repository's `worker`, at the commit Cargo.toml pins, run
+# with `wrangler dev`), so a paired device is shown to reconnect after either end restarts.
+name: Test
+
+on:
+  pull_request:
+    paths: ["host/**", "proto/**", "Cargo.toml", "Cargo.lock", ".github/workflows/test.yml"]
+  push:
+    branches: [main]
+    paths: ["host/**", "proto/**", "Cargo.toml", "Cargo.lock", ".github/workflows/test.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: HP2P commit
+        id: hp2p
+        run: echo "rev=$(grep -m1 -o 'hp2p", rev = "[0-9a-f]*' Cargo.toml | grep -o '[0-9a-f]\{40\}')" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: calumsbaird/hp2p
+          ref: ${{ steps.hp2p.outputs.rev }}
+          path: hp2p-src
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Start the HP2P Worker
+        working-directory: hp2p-src/worker
+        run: |
+          npm ci --no-audit --no-fund
+          nohup npm run dev > "$RUNNER_TEMP/worker.log" 2>&1 &
+          for i in $(seq 60); do curl -fsS http://127.0.0.1:8787/health && exit 0; sleep 2; done
+          cat "$RUNNER_TEMP/worker.log"; exit 1
+      - name: Libraries
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends libxkbcommon-dev libpixman-1-dev libgbm-dev
+      - run: rustup update stable --no-self-update && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Unit tests
+        run: cargo test --locked -p rb-host --lib --bins
+      - name: Reconnect after restarts
+        env:
+          RB_TEST_WORKER: http://127.0.0.1:8787
+          RUST_LOG: rb_host=debug,hp2p=debug
+        run: cargo test --locked -p rb-host --test reconnect -- --nocapture
+      - name: Worker log
+        if: failure()
+        run: tail -200 "$RUNNER_TEMP/worker.log"

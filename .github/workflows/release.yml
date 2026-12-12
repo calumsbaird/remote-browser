@@ -1,0 +1,151 @@
+# Builds rb-host for Linux on x86_64 and aarch64, installs each build with scripts/install.sh in
+# clean containers, and on a version tag (v*) publishes them with install.sh as a GitHub release:
+#   curl -fsSL https://github.com/calumsbaird/remote-browser/releases/latest/download/install.sh | sh
+# The host is built in Ubuntu 20.04 (glibc 2.31), so it runs on any newer Linux. Pull requests that
+# touch the host build and test the same way without publishing.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - "host/**"
+      - "proto/**"
+      - "client/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/install.sh"
+      - "scripts/package-host.sh"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  client:
+    runs-on: ubuntu-latest
+    env:
+      CONTAINER: docker
+    steps:
+      - uses: actions/checkout@v4
+      - name: Image tag
+        id: image
+        run: echo "tag=rb-build:$(sha256sum Dockerfile | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: ${{ steps.image.outputs.tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Build the client
+        run: ./scripts/container.sh ./scripts/build-client.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client-pkg
+          path: client/web/pkg
+
+  host:
+    needs: client
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    # Ubuntu 20.04 has glibc 2.31 and its archive is still served (Debian 11's security archive
+    # has moved since its support ended), so the build runs on any newer Linux.
+    container: ubuntu:20.04
+    env:
+      # The runner's HOME in a container isn't root's, which rustup refuses; pin its folders.
+      CARGO_HOME: /root/.cargo
+      RUSTUP_HOME: /root/.rustup
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: client-pkg
+          path: client/web/pkg
+      - name: Build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl pkg-config g++ libc6-dev binutils libxkbcommon-dev libpixman-1-dev libgbm-dev
+          curl -fsSL https://sh.rustup.rs | HOME=/root sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+      - name: Build and package
+        run: ./scripts/package-host.sh
+      - name: Check the binary
+        run: |
+          set -eu
+          bin=dist/rb-host-${{ matrix.arch }}-linux/rb-host
+          "$bin" --version
+          # Only the C library, libstdc++ and the two libraries Chrome itself needs.
+          objdump -p "$bin" | awk '/NEEDED/ {print $2}' | sort | tee needed.txt
+          if grep -vE '^(libc|libm|libgcc_s|libstdc\+\+|libdl|libpthread|librt|ld-linux.*|libxkbcommon|libpixman-1|libgbm)\.so' needed.txt; then
+            echo "unexpected shared library dependency" >&2; exit 1
+          fi
+          objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: host-${{ matrix.arch }}
+          path: dist/*.tar.gz*
+
+  # Install with install.sh, as a user would, in clean containers of several distributions.
+  install-test:
+    needs: host
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: host-${{ matrix.arch }}
+          path: dist
+      - name: Install in clean containers
+        run: |
+          set -eu
+          cp scripts/install.sh dist/
+          (cd dist && python3 -m http.server 8765 >/dev/null 2>&1 &)
+          sleep 1
+          for img in debian:bookworm-slim ubuntu:22.04 ubuntu:24.04 fedora:latest archlinux:latest; do
+            if [ "$img" = archlinux:latest ] && [ "${{ matrix.arch }}" != x86_64 ]; then continue; fi
+            echo "::group::$img"
+            docker run --rm --network host -v "$PWD/scripts/test-install.sh:/test.sh:ro" "$img" sh /test.sh http://127.0.0.1:8765
+            echo "::endgroup::"
+          done
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: install-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: host-*
+          path: dist
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          cp scripts/install.sh dist/
+          gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes --verify-tag

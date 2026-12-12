@@ -17,7 +17,29 @@ remote-browser runs a normal browser on a Linux machine you control. You use it 
 
 Networking comes from [HP2P (Happy 2P Eyeballs)](https://github.com/calumsbaird/hp2p), a separate library that other projects can use on their own.
 
-## Try it
+## Install
+
+On the Linux machine the browser should run on (x86_64 or aarch64, glibc 2.31 or later, so Debian 11, Ubuntu 20.04, Fedora, Arch and newer):
+
+```sh
+curl -fsSL https://browser.csbaird.com/install.sh | sh
+```
+
+It downloads the `rb-host` binary for this machine from the latest [release](https://github.com/calumsbaird/remote-browser/releases), checks its SHA-256 and puts it in `~/.local/bin` (`RB_INSTALL_DIR` changes that, `RB_VERSION=v0.1.0` picks a release). The same script is on each release, at `https://github.com/calumsbaird/remote-browser/releases/latest/download/install.sh`. No Rust or build tools are needed. Besides Chrome, the binary uses three libraries that every desktop Linux and anything that runs Chrome already has: libxkbcommon, pixman and libgbm; the installer says how to add any that are missing.
+
+```sh
+rb-host                    # start it: shows a QR code and a code to pair a device
+rb-host service install    # or run it in the background, started at login (systemd user service)
+rb-host pair               # a code for another device, any time
+rb-host status             # running? paired devices, and how each one is connected now
+rb-host devices            # paired devices; rb-host unpair NAME forgets one
+rb-host doctor             # checks Chrome, its sandbox and libraries, the display, the network
+rb-host run --save --listen 0.0.0.0:8080   # change a start option and keep it (rb-host config shows them)
+```
+
+The web client is built into the binary, so the local address works with no other files.
+
+## Build from source
 
 Building needs Rust, a C compiler, pkg-config, and the xkbcommon, pixman and GBM headers (`libxkbcommon-dev libpixman-1-dev libgbm-dev` on Debian and Ubuntu); VA-API, EGL and NVENC need no headers, as they are loaded when the host runs. Running needs nothing else: the host has its own Wayland compositor and H.264 encoder built in, so the browser gets a display of its own.
 
@@ -48,13 +70,16 @@ It runs as a normal headful browser with its own persistent profile (`--profile`
 ```sh
 ./scripts/build-client.sh --container   # web client: Rust compiled to WebAssembly, in the build image (Podman or Docker)
 cargo run --release -p rb-host     # prints a QR code, a pairing code and http://127.0.0.1:8080/#t=<token>
+./scripts/package-host.sh          # a release archive in dist/, as CI makes them
 ```
 
-From another device, scan the QR code, or open [browser.csbaird.com](https://browser.csbaird.com) and enter the pairing code (like `42-maple-otter`). The two ends then pin each other's keys, and that device reconnects by itself from then on. The panel shows the route in use (relay, direct, LAN or TURN) and its round trip. Pairing goes through the HP2P connection manager at `hp2p.csbaird.com` (`--worker` changes it); `--no-pair` keeps the saved pairings without offering a new code, `--no-hp2p` turns HP2P off, and `rb-host --unpair` forgets every paired device.
+From another device, scan the QR code, or open [browser.csbaird.com](https://browser.csbaird.com) and enter the pairing code (like `42-maple-otter`). The two ends then pin each other's keys, and that device reconnects by itself from then on. The panel shows the route in use (relay, direct, LAN or TURN) and its round trip. Pairing goes through the HP2P connection manager at `hp2p.csbaird.com` (`--worker` changes it); `--no-pair` keeps the saved pairings without offering a new code, `--no-hp2p` turns HP2P off, and `rb-host unpair all` forgets every paired device.
 
 The build image (`Dockerfile`) pins Rust, wasm-bindgen-cli, clang, wasm-opt and wrangler, and CI builds in the same image. To build without it you need `rustup target add wasm32-unknown-unknown`, `cargo install wasm-bindgen-cli --version 0.2.130`, clang, and binaryen's `wasm-opt` for a smaller file. `scripts/container.sh` runs any command in the image, for example `scripts/container.sh wrangler deploy -c site/wrangler.jsonc` with `CLOUDFLARE_API_TOKEN` set. On every merge to main, CI writes the built site to the `deploy` branch, and Cloudflare Workers Builds deploys that branch to browser.csbaird.com ([site/deploy](site/deploy/README.md) has the settings).
 
-On the host machine itself you can also open the printed local address. It serves on 127.0.0.1 only; the token in the address is needed to connect. `rb-host --help` lists the options.
+On the host machine itself you can also open the printed local address (`rb-host status` shows it again). It serves on 127.0.0.1 only; the token in the address is needed to connect. `rb-host help` lists the commands and options.
+
+Releases: pushing a `v*` tag makes CI build `rb-host` for x86_64 and aarch64 in Ubuntu 20.04 (so it runs on glibc 2.31 and later), check which libraries it links, install it with `install.sh` in clean Debian, Ubuntu, Fedora and Arch containers, and publish the archives, their checksums and `install.sh` as a GitHub release (`.github/workflows/release.yml`).
 
 The page is full screen. The round button, which you can drag anywhere, opens a panel with the address bar, connection status, settings and docs.
 

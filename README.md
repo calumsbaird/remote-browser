@@ -79,7 +79,7 @@ The build image (`Dockerfile`) pins Rust, wasm-bindgen-cli, clang, wasm-opt and 
 
 On the host machine itself you can also open the printed local address (`rb-host status` shows it again). It serves on 127.0.0.1 only; the token in the address is needed to connect. `rb-host help` lists the commands and options.
 
-Releases: pushing a `v*` tag makes CI build `rb-host` for x86_64 and aarch64 in Debian 11 (so it runs on glibc 2.31 and later), check which libraries it links, install it with `install.sh` in clean Debian, Ubuntu, Fedora and Arch containers, and publish the archives, their checksums and `install.sh` as a GitHub release (`.github/workflows/release.yml`).
+Releases: pushing a `v*` tag makes CI build `rb-host` for x86_64 and aarch64 in Ubuntu 20.04 (so it runs on glibc 2.31 and later), check which libraries it links, install it with `install.sh` in clean Debian, Ubuntu, Fedora and Arch containers, and publish the archives, their checksums and `install.sh` as a GitHub release (`.github/workflows/release.yml`).
 
 The page is full screen. The round button, which you can drag anywhere, opens a panel with the address bar, connection status, settings and docs.
 

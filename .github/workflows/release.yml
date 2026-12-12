@@ -1,7 +1,7 @@
 # Builds rb-host for Linux on x86_64 and aarch64, installs each build with scripts/install.sh in
 # clean containers, and on a version tag (v*) publishes them with install.sh as a GitHub release:
 #   curl -fsSL https://github.com/calumsbaird/remote-browser/releases/latest/download/install.sh | sh
-# The host is built in Debian 11 (glibc 2.31), so it runs on any newer Linux. Pull requests that
+# The host is built in Ubuntu 20.04 (glibc 2.31), so it runs on any newer Linux. Pull requests that
 # touch the host build and test the same way without publishing.
 name: Release
 
@@ -63,7 +63,9 @@ jobs:
           - runner: ubuntu-24.04-arm
             arch: aarch64
     runs-on: ${{ matrix.runner }}
-    container: rust:1.97-slim-bullseye
+    # Ubuntu 20.04 has glibc 2.31 and its archive is still served (Debian 11's security archive
+    # has moved since its support ended), so the build runs on any newer Linux.
+    container: ubuntu:20.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -72,8 +74,11 @@ jobs:
           path: client/web/pkg
       - name: Build dependencies
         run: |
+          export DEBIAN_FRONTEND=noninteractive
           apt-get update
-          apt-get install -y --no-install-recommends pkg-config g++ libxkbcommon-dev libpixman-1-dev libgbm-dev
+          apt-get install -y --no-install-recommends ca-certificates curl pkg-config g++ libc6-dev binutils libxkbcommon-dev libpixman-1-dev libgbm-dev
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Build and package
         run: ./scripts/package-host.sh
       - name: Check the binary
@@ -115,7 +120,7 @@ jobs:
           cp scripts/install.sh dist/
           (cd dist && python3 -m http.server 8765 >/dev/null 2>&1 &)
           sleep 1
-          for img in debian:bullseye-slim debian:bookworm-slim ubuntu:22.04 ubuntu:24.04 fedora:latest archlinux:latest; do
+          for img in debian:bookworm-slim ubuntu:22.04 ubuntu:24.04 fedora:latest archlinux:latest; do
             if [ "$img" = archlinux:latest ] && [ "${{ matrix.arch }}" != x86_64 ]; then continue; fi
             echo "::group::$img"
             docker run --rm --network host -v "$PWD/scripts/test-install.sh:/test.sh:ro" "$img" sh /test.sh http://127.0.0.1:8765

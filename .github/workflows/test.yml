@@ -50,7 +50,7 @@ jobs:
       - name: Reconnect after restarts
         env:
           RB_TEST_WORKER: http://127.0.0.1:8787
-          RUST_LOG: rb_host=debug,hp2p=info
+          RUST_LOG: rb_host=debug,hp2p=debug
         run: cargo test --locked -p rb-host --test reconnect -- --nocapture
       - name: Worker log
         if: failure()

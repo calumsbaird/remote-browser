@@ -1,8 +1,8 @@
 #!/bin/sh
 # Build a release tarball of rb-host for this machine's architecture, as the release workflow
 # does: dist/rb-host-<arch>-linux.tar.gz and its .sha256. Build the web client first
-# (scripts/build-client.sh) so the binary carries it. CI runs this in an old Debian
-# (rust:*-bullseye) so the binary runs on any Linux with glibc 2.31 or later.
+# (scripts/build-client.sh) so the binary carries it. CI runs this
+# (Ubuntu 20.04) so the binary runs on any Linux with glibc 2.31 or later.
 set -eu
 cd "$(dirname "$0")/.."
 [ -f client/web/pkg/rb_client_bg.wasm ] || { echo "Build the web client first: scripts/build-client.sh" >&2; exit 1; }

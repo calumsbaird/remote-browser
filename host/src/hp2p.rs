@@ -225,7 +225,10 @@ async fn serve(s: Session, device: &str, path: &Path, cmds: &mpsc::Sender<Cmd>) 
     });
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let viewer = async {
-        let Some((send, recv)) = s.accept().await else { return };
+        let Some((send, recv)) = s.accept().await else {
+            debug!(device = %device, "the session stopped taking streams");
+            return;
+        };
         let (tx, rx) = mpsc::channel::<ToClient>(16);
         if cmds.send(Cmd::Connect { id, tx }).await.is_err() {
             return;
@@ -261,6 +264,7 @@ async fn serve(s: Session, device: &str, path: &Path, cmds: &mpsc::Sender<Cmd>) 
         _ = replaced => info!(device = %device, "device reconnected; replacing its old session"),
         _ = removed(path) => info!(device = %device, "pairing removed; disconnecting the device"),
     }
+    debug!(device = %device, reason = ?s.conn.close_reason(), "session ending");
     let _ = cmds.send(Cmd::Disconnect { id }).await;
     s.conn.close(0u32.into(), b"bye");
     s.endpoint.close().await;

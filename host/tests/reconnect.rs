@@ -4,9 +4,13 @@
 //! folder and set RB_TEST_WORKER=http://127.0.0.1:8787 (CI does this). Without it the test
 //! is skipped.
 //!
-//! The host side is `rb_host::hp2p::run`, as `rb-host` runs it, on a runtime of its own, so
-//! dropping that runtime stops it the way a restart would. The device side is a native HP2P
-//! client that opens a stream and says hello, as the web client does.
+//! The host side is `rb_host::hp2p::run`, as `rb-host` runs it, in a child process (this test
+//! binary run again with RB_TEST_HOST_DIR set), so killing the child is a real restart. It
+//! reports what the host sees as lines on stdout. The device side is a native HP2P client in
+//! this process that opens a stream and says hello, as the web client does.
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use rb_host::driver::Cmd;
@@ -15,40 +19,102 @@ use rb_proto::ToHost;
 use tokio::sync::mpsc;
 
 const WAIT: Duration = Duration::from_secs(45);
+const MARK: &str = "RBTEST ";
 
+/// The host, running in a child process.
 struct Host {
-    rt: Option<tokio::runtime::Runtime>,
+    child: Child,
+    lines: mpsc::UnboundedReceiver<String>,
 }
 
 impl Host {
-    fn start(worker: &str, dir: &std::path::Path, cmds: mpsc::Sender<Cmd>) -> Host {
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        let cfg = hp2p::Config { worker: worker.into(), site: "http://site.invalid".into(), dir: dir.into(), pair: true };
-        rt.spawn(async move {
-            if let Err(e) = hp2p::run(cfg, cmds).await {
-                panic!("host stopped: {e:#}");
+    fn start(worker: &str, dir: &Path) -> Host {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["host_process", "--exact", "--nocapture", "--test-threads=1"])
+            .env("RB_TEST_HOST_DIR", dir)
+            .env("RB_TEST_WORKER", worker)
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start the host process");
+        let out = child.stdout.take().unwrap();
+        let (tx, lines) = mpsc::unbounded_channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if let Some(rest) = line.strip_prefix(MARK) {
+                    let _ = tx.send(rest.to_string());
+                }
             }
         });
-        Host { rt: Some(rt) }
+        Host { child, lines }
+    }
+
+    /// The rest of the next line from the host that starts with `what`.
+    async fn next(&mut self, what: &str, wait: Duration) -> String {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let line = tokio::time::timeout_at(deadline, self.lines.recv())
+                .await
+                .unwrap_or_else(|_| panic!("the host said no {what} in time"))
+                .expect("the host process ended");
+            if let Some(rest) = line.strip_prefix(what) {
+                return rest.trim().to_string();
+            }
+        }
+    }
+
+    /// Wait for the host to hand its driver a new viewer that says hello.
+    async fn hello(&mut self) -> String {
+        self.next("HELLO", WAIT).await
     }
 }
 
 impl Drop for Host {
     fn drop(&mut self) {
-        // Stops every task the host started, as the process ending would.
-        self.rt.take().unwrap().shutdown_background();
+        // Killed, as a crash or a reboot would stop it.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
-/// Wait for the host to hand the driver a new viewer that says hello.
-async fn hello(rx: &mut mpsc::Receiver<Cmd>) -> u64 {
-    let deadline = tokio::time::Instant::now() + WAIT;
-    let mut connected = None;
-    loop {
-        let cmd = tokio::time::timeout_at(deadline, rx.recv()).await.expect("no viewer reached the host in time").expect("host gone");
+/// The host process: run the host and report what it sees. Does nothing in a normal run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_process() {
+    let Ok(dir) = std::env::var("RB_TEST_HOST_DIR") else { return };
+    let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).try_init();
+    let worker = std::env::var("RB_TEST_WORKER").unwrap();
+    let (tx, mut rx) = mpsc::channel(64);
+    let cfg = hp2p::Config { worker, site: "http://site.invalid".into(), dir: dir.into(), pair: true };
+    tokio::spawn(async move {
+        if let Err(e) = hp2p::run(cfg, tx).await {
+            panic!("host stopped: {e:#}");
+        }
+    });
+    // Report the pairing code and the devices the host is serving whenever they change.
+    tokio::spawn(async move {
+        let (mut code, mut devices) = (None, None);
+        loop {
+            let st = state::get();
+            let c = st.pairing.map(|p| p.code);
+            if c.is_some() && c != code {
+                println!("{MARK}CODE {}", c.clone().unwrap());
+                code = c;
+            }
+            let d: Vec<String> = st.devices.keys().cloned().collect();
+            if Some(&d) != devices.as_ref() {
+                println!("{MARK}DEVICES {}", d.join(","));
+                devices = Some(d);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    // Stand in for the driver: keep each viewer's channel open, as the driver does, and
+    // report each hello.
+    let mut viewers = Vec::new();
+    while let Some(cmd) = rx.recv().await {
         match cmd {
-            Cmd::Connect { id, .. } => connected = Some(id),
-            Cmd::Msg { id, msg: ToHost::Hello { .. } } if Some(id) == connected => return id,
+            Cmd::Connect { id, tx } => viewers.push((id, tx)),
+            Cmd::Msg { id, msg: ToHost::Hello { .. } } => println!("{MARK}HELLO {id}"),
+            Cmd::Disconnect { id } => viewers.retain(|(v, _)| *v != id),
             _ => {}
         }
     }
@@ -67,63 +133,67 @@ async fn close(s: ::hp2p::Session) {
     s.endpoint.close().await;
 }
 
+async fn reconnect(record: &::hp2p::PairRecord) -> ::hp2p::Session {
+    tokio::time::timeout(WAIT, ::hp2p::reconnect(::hp2p::Options::new(""), record))
+        .await
+        .expect("reconnect timed out")
+        .expect("reconnect")
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn device_reconnects_after_either_end_restarts() {
+    if std::env::var("RB_TEST_HOST_DIR").is_ok() {
+        return;
+    }
     let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).try_init();
     let Ok(worker) = std::env::var("RB_TEST_WORKER") else {
         eprintln!("skipped: set RB_TEST_WORKER to an HP2P Worker, e.g. http://127.0.0.1:8787 from `npm run dev`");
         return;
     };
     let dir = std::env::temp_dir().join(format!("rb-reconnect-{}", std::process::id()));
-    let (tx, mut rx) = mpsc::channel(64);
-    let host = Host::start(&worker, &dir, tx.clone());
+    let mut host = Host::start(&worker, &dir);
 
     // Pair with the code the host offers, as a new device does.
-    let code = tokio::time::timeout(WAIT, async {
-        loop {
-            if let Some(p) = state::get().pairing {
-                return p.code;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("the host offered no pairing code");
+    let code = host.next("CODE", WAIT).await;
     let s = tokio::time::timeout(WAIT, ::hp2p::join(::hp2p::Options::new(worker.clone()), &code)).await.expect("pairing timed out").expect("pair");
     let record = s.pair_record();
     let _streams = say_hello(&s).await;
-    let first = hello(&mut rx).await;
+    let first = host.hello().await;
     assert_eq!(hp2p::load(&dir).len(), 1, "the host saved the pairing");
 
     // 1. The device restarts (a page reload, a phone waking up): it comes back with no code.
     close(s).await;
-    let s = tokio::time::timeout(WAIT, ::hp2p::reconnect(::hp2p::Options::new(""), &record)).await.expect("reconnect timed out").expect("reconnect");
+    let s = reconnect(&record).await;
     let _streams = say_hello(&s).await;
-    let second = hello(&mut rx).await;
+    let second = host.hello().await;
     assert_ne!(first, second);
 
     // 2. The device comes back while its old session still looks open to the host.
-    let s2 = tokio::time::timeout(WAIT, ::hp2p::reconnect(::hp2p::Options::new(""), &record)).await.expect("reconnect timed out").expect("reconnect");
+    let s2 = reconnect(&record).await;
     let _streams2 = say_hello(&s2).await;
-    let third = hello(&mut rx).await;
+    let third = host.hello().await;
     assert_ne!(second, third);
     drop(_streams);
+    drop(_streams2);
     close(s).await;
+    close(s2).await;
 
     // 3. The host restarts: it reads the saved pairing and the device reconnects to it.
     drop(host);
-    close(s2).await;
-    let host = Host::start(&worker, &dir, tx.clone());
-    let s = tokio::time::timeout(WAIT, ::hp2p::reconnect(::hp2p::Options::new(""), &record)).await.expect("reconnect timed out").expect("reconnect");
+    let mut host = Host::start(&worker, &dir);
+    let s = reconnect(&record).await;
     let _streams = say_hello(&s).await;
-    hello(&mut rx).await;
+    host.hello().await;
 
     // 4. Forgetting the device stops the host waiting for it.
-    let short = hp2p::short_id(&record_peer_of_host(&dir));
+    let short = hp2p::short_id(&hp2p::load(&dir).pop().expect("a saved pairing").1.peer);
     assert_eq!(hp2p::forget_all(&dir).unwrap(), 1);
     tokio::time::timeout(Duration::from_secs(10), async {
-        while state::get().devices.contains_key(&short) {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+        loop {
+            let d = host.next("DEVICES", Duration::from_secs(10)).await;
+            if !d.split(',').any(|x| x == short) {
+                return;
+            }
         }
     })
     .await
@@ -132,9 +202,4 @@ async fn device_reconnects_after_either_end_restarts() {
     close(s).await;
     drop(host);
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// The device's id as the host knows it.
-fn record_peer_of_host(dir: &std::path::Path) -> String {
-    hp2p::load(dir).pop().expect("a saved pairing").1.peer
 }

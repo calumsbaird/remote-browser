@@ -46,6 +46,9 @@
   .badge { font-size: 12px; font-weight: 600; padding: 1px 7px; border-radius: 10px; background: var(--field); color: var(--mut); vertical-align: middle; }
   .badge:empty { display: none; }
   #code { flex: 1; min-width: 0; height: 34px; padding: 0 10px; border-radius: 8px; border: 0; background: var(--field); color: var(--ink); font-size: 16px; }
+  .copy { position: relative; }
+  .copy pre { padding-right: 64px !important; white-space: pre-wrap; word-break: break-all; }
+  .copy-btn { position: absolute; top: 4px; right: 4px; height: 28px !important; }
   #log { max-height: 220px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; font-size: 12px; }
 </style>
 </head>
@@ -72,7 +75,7 @@
   <p id="status">Not connected</p>
   <p id="route" class="mut"></p>
   <div id="pair" class="hide">
-    <p id="how" class="mut">Start <code>rb-host</code> on your machine (see below). It prints a QR code and a code like <code>42-maple-otter</code>. Scan the QR code with this device, or type the code here.</p>
+    <p id="how" class="mut">Start <code>rb-host</code> on your machine (see Run a host below). It prints a QR code and a code like <code>42-maple-otter</code>. Scan the QR code with this device, or type the code here.</p>
     <div class="nav">
       <input id="code" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="Pairing code" aria-label="Pairing code">
       <button id="pair-go" class="plain">Pair</button>
@@ -91,15 +94,16 @@
   <p>remote-browser keeps one browser on a machine you control. You log in once, open it from a web page on any device, and the sites run on your machine, not on the device in your hand.</p>
 
   <h2>Run a host</h2>
-  <p>On a Linux machine with Rust, Chrome or Chromium, and ideally Xvfb:</p>
-<pre>git clone https://github.com/calumsbaird/remote-browser
-cd remote-browser
-rustup target add wasm32-unknown-unknown
-cargo install wasm-bindgen-cli --version 0.2.130
-./scripts/build-client.sh
-cargo run --release -p rb-host</pre>
-  <p>It prints a QR code and a pairing code. Scan the QR code with your phone, or enter the code on this page, from any device and any network. On the host machine itself you can also open the local address it prints (127.0.0.1 only, with a token).</p>
-  <p class="mut"><code>rb-host --unpair</code> forgets every paired device. <code>rb-host --help</code> lists the options.</p>
+  <p>On the Linux machine the browser should run on (x86_64 or ARM), install <code>rb-host</code> with one command. It needs no Rust or build tools.</p>
+  <div class="copy"><pre id="install-cmd">curl -fsSL https://github.com/calumsbaird/remote-browser/releases/latest/download/install.sh | sh</pre><button class="plain copy-btn" data-copy="install-cmd">Copy</button></div>
+  <p>Then start it:</p>
+  <div class="copy"><pre id="start-cmd">rb-host</pre><button class="plain copy-btn" data-copy="start-cmd">Copy</button></div>
+  <p>It shows a QR code and a pairing code. Scan the QR code with your phone, or enter the code on this page, from any device and any network. Each device pairs once and reconnects by itself after that.</p>
+  <ul class="mut">
+    <li><code>rb-host service install</code> keeps it running in the background and starts it again after a restart.</li>
+    <li><code>rb-host pair</code> shows a code for another device, <code>rb-host status</code> shows who is connected and how, and <code>rb-host doctor</code> checks Chrome, the display and the network.</li>
+    <li>It uses Chrome or Chromium if one is installed. On x86_64 it downloads Chrome for Testing otherwise; on ARM, install Chromium first.</li>
+  </ul>
 
   <h2>How pairing works</h2>
   <ul>
@@ -116,9 +120,23 @@ cargo run --release -p rb-host</pre>
   </ul>
 
   <h2>Open source</h2>
-  <p>Code at <a href="https://github.com/calumsbaird/remote-browser">github.com/calumsbaird/remote-browser</a>, under MIT or Apache-2.0.</p>
+  <p>Code at <a href="https://github.com/calumsbaird/remote-browser">github.com/calumsbaird/remote-browser</a>, under MIT or Apache-2.0. The README there says how to build it from source.</p>
 </aside>
 
+<script>
+  // The install command from this site, and the copy buttons.
+  if (location.protocol === "https:") {
+    document.getElementById("install-cmd").textContent = `curl -fsSL ${location.origin}/install.sh | sh`;
+  }
+  for (const b of document.querySelectorAll(".copy-btn")) {
+    b.addEventListener("click", async () => {
+      const text = document.getElementById(b.dataset.copy).textContent;
+      try { await navigator.clipboard.writeText(text); b.textContent = "Copied"; }
+      catch { getSelection().selectAllChildren(document.getElementById(b.dataset.copy)); b.textContent = "Select"; }
+      setTimeout(() => { b.textContent = "Copy"; }, 1500);
+    });
+  }
+</script>
 <script type="module">
   import init, { boot } from "./pkg/rb_client.js";
   await init();

@@ -20,6 +20,7 @@ iroh = { git = "https://github.com/calumsbaird/hp2p", rev = "1491983c36e45a91a23
 
 [profile.release]
 lto = true
+strip = true
 
 
 # The web client: small over fast.

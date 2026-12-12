@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::driver::Cmd;
+use crate::state;
 
 /// Default connection manager: the project's public HP2P Worker.
 pub const DEFAULT_WORKER: &str = "https://hp2p.csbaird.com";
@@ -55,6 +56,7 @@ pub async fn run(cfg: Config, cmds: mpsc::Sender<Cmd>) -> Result<()> {
         tokio::spawn(peer_loop(cfg.clone(), path, rec, None, cmds.clone()));
     }
     if !cfg.pair {
+        state::update(|s| s.pairing_off = true);
         std::future::pending::<()>().await;
     }
     let mut backoff = Duration::from_secs(2);
@@ -71,9 +73,9 @@ pub async fn run(cfg: Config, cmds: mpsc::Sender<Cmd>) -> Result<()> {
         };
         backoff = Duration::from_secs(2);
         let code = hosting.code.to_string();
-        show_code(&cfg.site, &code);
+        show_code(&cfg.site, &code, CODE_LIFETIME);
         match tokio::time::timeout(CODE_LIFETIME, hosting.wait()).await {
-            Err(_) => info!("pairing code {code} expired; here is a new one"),
+            Err(_) => debug!("pairing code {code} expired; taking a new one"),
             Ok(Err(e)) => {
                 warn!("pairing with code {code} failed: {e:#}");
                 tokio::time::sleep(Duration::from_secs(2)).await;
@@ -86,6 +88,7 @@ pub async fn run(cfg: Config, cmds: mpsc::Sender<Cmd>) -> Result<()> {
                     Err(e) => warn!("paired, but couldn't save the pairing: {e:#}"),
                 }
                 prune(&cfg.dir);
+                state::update(|s| s.pairing = None);
                 tokio::spawn(peer_loop(cfg.clone(), path, rec, Some(session), cmds.clone()));
             }
         }
@@ -100,36 +103,83 @@ fn report(code: &str, stage: &'static str, worker: &str, e: &anyhow::Error) {
     hp2p::errors::spawn_report(worker, hp2p::errors::ErrorReport::new(code, "rb-host", stage, e));
 }
 
-/// Print the code, the invite link and a QR code of the link for a phone to scan.
-fn show_code(site: &str, code: &str) {
-    let link = format!("{}/#pair={code}", site.trim_end_matches('/'));
-    let qr = qrcode::QrCode::new(link.as_bytes())
+/// The invite link a code makes.
+pub fn invite_link(site: &str, code: &str) -> String {
+    format!("{}/#pair={code}", site.trim_end_matches('/'))
+}
+
+/// A QR code of `text`, drawn with block characters for a terminal.
+pub fn qr_text(text: &str) -> String {
+    qrcode::QrCode::new(text.as_bytes())
         .map(|q| q.render::<qrcode::render::unicode::Dense1x2>().quiet_zone(true).build())
-        .unwrap_or_default();
-    println!("{qr}\nPair a device: scan the code above, open {link}\nor enter the code {code} at {site}\n");
+        .unwrap_or_default()
+}
+
+/// Every way to pair a device with this code, for a terminal.
+pub fn pairing_text(site: &str, code: &str, minutes: u64) -> String {
+    let link = invite_link(site, code);
+    format!(
+        "{qr}\nTo use this browser from another device, pair it once:\n  \
+         - Phone or tablet: scan the QR code above with the camera.\n  \
+         - Any device: open {link}\n  \
+         - Or open {site} and enter the code {code}\n\n\
+         The code works for {minutes} minutes; `rb-host pair` shows the current one any time.\n",
+        qr = qr_text(&link),
+    )
+}
+
+/// Print the code and share it with `rb-host pair`.
+fn show_code(site: &str, code: &str, lifetime: Duration) {
+    let link = invite_link(site, code);
+    state::update(|s| {
+        s.pairing = Some(state::Pairing { code: code.into(), link: link.clone(), site: site.into(), expires: state::now() + lifetime.as_secs() })
+    });
+    // Print the full QR code once; after that only the new code, so a terminal or the
+    // service's log isn't filled with QR codes every ten minutes.
+    static SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SHOWN.swap(true, Ordering::Relaxed) {
+        println!("{}", pairing_text(site, code, lifetime.as_secs() / 60));
+    }
     info!("pairing code {code} ({link})");
+}
+
+/// Short id of a paired device: the start of its key, as `rb-host devices` shows it.
+pub fn short_id(peer: &str) -> String {
+    peer.chars().take(8).collect()
+}
+
+/// Resolves once the pairing file is gone (`rb-host unpair` removed it).
+async fn removed(path: &Path) {
+    while path.exists() {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
 }
 
 /// Keep one paired device served: wait for it, serve it, wait again.
 async fn peer_loop(cfg: Arc<Config>, path: PathBuf, rec: PairRecord, mut first: Option<Session>, cmds: mpsc::Sender<Cmd>) {
-    let short = rec.peer.chars().take(8).collect::<String>();
+    let short = short_id(&rec.peer);
+    state::update(|s| {
+        s.devices.entry(short.clone()).or_default();
+    });
     let mut backoff = Duration::from_secs(1);
     let mut failures = 0u32;
     loop {
         if !path.exists() {
-            info!(device = %short, "pairing removed; no longer waiting for this device");
-            return;
+            break;
         }
         let s = match first.take() {
             Some(s) => Ok(s),
             // An empty Worker means the one the pair was made on.
-            None => hp2p::reconnect(options(""), &rec).await,
+            None => tokio::select! {
+                s = hp2p::reconnect(options(""), &rec) => s,
+                _ = removed(&path) => break,
+            },
         };
         match s {
             Ok(s) => {
                 backoff = Duration::from_secs(1);
                 failures = 0;
-                serve(s, &short, &cmds).await;
+                serve(s, &short, &path, &cmds).await;
             }
             Err(e) => {
                 failures += 1;
@@ -137,22 +187,40 @@ async fn peer_loop(cfg: Arc<Config>, path: PathBuf, rec: PairRecord, mut first: 
                     report("session.reconnect", "relay", &cfg.worker, &e);
                 }
                 debug!(device = %short, "waiting for the device failed: {e:#}");
-                tokio::time::sleep(backoff).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => {}
+                    _ = removed(&path) => break,
+                }
                 backoff = (backoff * 2).min(Duration::from_secs(30));
             }
         }
     }
+    info!(device = %short, "pairing removed; no longer waiting for this device");
+    state::update(|s| {
+        s.devices.remove(&short);
+    });
+}
+
+fn show_route(s: &Session, device: &str) {
+    let (route, rtt) = s.current_route();
+    state::update(|st| {
+        let d = st.devices.entry(device.to_string()).or_default();
+        d.route = Some(route);
+        d.rtt_ms = rtt.map(|d| d.as_millis() as u64);
+        d.last_seen = Some(state::now());
+    });
 }
 
 /// Serve one session until it ends. A new connection from the same device (a page reload,
 /// a network change) replaces it straight away rather than waiting for the old one to time out.
-async fn serve(s: Session, device: &str, cmds: &mpsc::Sender<Cmd>) {
+async fn serve(s: Session, device: &str, path: &Path, cmds: &mpsc::Sender<Cmd>) {
     let s = Arc::new(s);
     let ev = s.clone();
     let dev = device.to_string();
     let events = tokio::spawn(async move {
         while let Some(e) = ev.next_event().await {
             info!(device = %dev, "{e}");
+            show_route(&ev, &dev);
         }
     });
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -183,15 +251,28 @@ async fn serve(s: Session, device: &str, cmds: &mpsc::Sender<Cmd>) {
     };
     let (route, rtt) = s.current_route();
     info!(device = %device, route = %route, rtt_ms = rtt.map(|d| d.as_millis() as u64).unwrap_or(0), "device connected");
+    state::update(|st| {
+        let d = st.devices.entry(device.to_string()).or_default();
+        *d = state::Device { connected: true, route: Some(route), rtt_ms: rtt.map(|d| d.as_millis() as u64), since: Some(state::now()), last_seen: Some(state::now()) };
+    });
     tokio::select! {
         _ = viewer => {}
         e = s.conn.closed() => debug!(device = %device, "session closed: {e}"),
         _ = replaced => info!(device = %device, "device reconnected; replacing its old session"),
+        _ = removed(path) => info!(device = %device, "pairing removed; disconnecting the device"),
     }
     let _ = cmds.send(Cmd::Disconnect { id }).await;
     s.conn.close(0u32.into(), b"bye");
     s.endpoint.close().await;
     events.abort();
+    state::update(|st| {
+        if let Some(d) = st.devices.get_mut(device) {
+            d.connected = false;
+            d.route = None;
+            d.rtt_ms = None;
+            d.last_seen = Some(state::now());
+        }
+    });
     info!(device = %device, "device disconnected");
 }
 
@@ -217,7 +298,8 @@ async fn read_loop(mut recv: RecvStream, id: u64, cmds: &mpsc::Sender<Cmd>) -> R
     }
 }
 
-fn load(dir: &Path) -> Vec<(PathBuf, PairRecord)> {
+/// The pairings saved in `dir` (this host's side of each).
+pub fn load(dir: &Path) -> Vec<(PathBuf, PairRecord)> {
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir(dir) else { return out };
     for e in rd.flatten() {
@@ -250,11 +332,19 @@ fn prune(dir: &Path) {
 
 /// Forget every paired device.
 pub fn forget_all(dir: &Path) -> Result<usize> {
-    let all = load(dir);
-    for (p, _) in &all {
-        std::fs::remove_file(p).with_context(|| format!("removing {}", p.display()))?;
+    forget(dir, |_| true)
+}
+
+/// Forget the paired devices `which` picks; a running host drops them within seconds.
+pub fn forget(dir: &Path, which: impl Fn(&PairRecord) -> bool) -> Result<usize> {
+    let mut n = 0;
+    for (p, r) in load(dir) {
+        if which(&r) {
+            std::fs::remove_file(&p).with_context(|| format!("removing {}", p.display()))?;
+            n += 1;
+        }
     }
-    Ok(all.len())
+    Ok(n)
 }
 
 fn save(path: &Path, rec: &PairRecord) -> Result<()> {

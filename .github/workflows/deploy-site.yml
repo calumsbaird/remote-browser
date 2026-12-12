@@ -12,6 +12,7 @@ on:
       - "proto/**"
       - "site/**"
       - "scripts/build-client.sh"
+      - "scripts/install.sh"
       - "scripts/container.sh"
       - "Dockerfile"
       - "Cargo.toml"
@@ -75,6 +76,8 @@ jobs:
           mkdir -p "$out/public"
           cp -R client/web/. "$out/public/"
           rm -f "$out/public/pkg/.gitignore"
+          # The one-line installer: curl -fsSL https://<this site>/install.sh | sh
+          cp scripts/install.sh "$out/public/install.sh"
           cp site/deploy/wrangler.jsonc site/deploy/package.json site/deploy/README.md "$out/"
           git -C "$out" add -A
           if git -C "$out" diff --cached --quiet; then

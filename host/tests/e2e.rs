@@ -80,7 +80,7 @@ async fn viewer_sees_frames_and_drives_the_browser() {
     tokio::spawn(driver::run(cdp, events, cmd_rx, driver::Options { jpeg_quality: 70, output: None, video: false }));
 
     let client_dir = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../client/web"));
-    let app = server::router(client_dir, "tok".into(), cmd_tx);
+    let app = server::router(server::Client::Dir(client_dir), "tok".into(), cmd_tx);
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });

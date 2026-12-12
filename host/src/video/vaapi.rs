@@ -48,8 +48,8 @@ table! {
     get_display_drm: b"vaGetDisplayDRM\0" => fn(c_int) -> VADisplay;
     initialize: b"vaInitialize\0" => fn(VADisplay, *mut c_int, *mut c_int) -> VAStatus;
     terminate: b"vaTerminate\0" => fn(VADisplay) -> VAStatus;
-    error_str: b"vaErrorStr\0" => fn(VAStatus) -> *const i8;
-    vendor: b"vaQueryVendorString\0" => fn(VADisplay) -> *const i8;
+    error_str: b"vaErrorStr\0" => fn(VAStatus) -> *const std::ffi::c_char;
+    vendor: b"vaQueryVendorString\0" => fn(VADisplay) -> *const std::ffi::c_char;
     max_entrypoints: b"vaMaxNumEntrypoints\0" => fn(VADisplay) -> c_int;
     query_entrypoints: b"vaQueryConfigEntrypoints\0" => fn(VADisplay, VAProfile, *mut VAEntrypoint, *mut c_int) -> VAStatus;
     get_config_attributes: b"vaGetConfigAttributes\0" => fn(VADisplay, VAProfile, VAEntrypoint, *mut VAConfigAttrib, c_int) -> VAStatus;

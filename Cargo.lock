@@ -1520,7 +1520,7 @@ dependencies = [
 [[package]]
 name = "hp2p"
 version = "0.1.0"
-source = "git+https://github.com/calumsbaird/hp2p?rev=1491983c36e45a91a2375fe995a7316269326b7b#1491983c36e45a91a2375fe995a7316269326b7b"
+source = "git+https://github.com/calumsbaird/hp2p?rev=6b4044d4cd21a862f99b54afac4c6d7599698beb#6b4044d4cd21a862f99b54afac4c6d7599698beb"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1654,6 +1654,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rustls",
+ "rustls-native-certs",
  "tokio",
  "tokio-rustls",
  "tower-service",
@@ -1890,7 +1891,7 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 [[package]]
 name = "iroh"
 version = "1.7.0"
-source = "git+https://github.com/calumsbaird/hp2p?rev=1491983c36e45a91a2375fe995a7316269326b7b#1491983c36e45a91a2375fe995a7316269326b7b"
+source = "git+https://github.com/calumsbaird/hp2p?rev=6b4044d4cd21a862f99b54afac4c6d7599698beb#6b4044d4cd21a862f99b54afac4c6d7599698beb"
 dependencies = [
  "backon",
  "blake3",
@@ -2038,6 +2039,7 @@ dependencies = [
  "reqwest 0.13.5",
  "rustls",
  "rustls-pki-types",
+ "rustls-platform-verifier",
  "serde",
  "serde_bytes",
  "strum",
@@ -3556,6 +3558,7 @@ dependencies = [
  "pin-project-lite",
  "quinn",
  "rustls",
+ "rustls-native-certs",
  "rustls-pki-types",
  "serde",
  "serde_json",
@@ -4746,6 +4749,7 @@ dependencies = [
  "futures-util",
  "log",
  "rustls",
+ "rustls-native-certs",
  "rustls-pki-types",
  "tokio",
  "tokio-rustls",

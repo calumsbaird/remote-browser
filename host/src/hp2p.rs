@@ -179,7 +179,7 @@ async fn peer_loop(cfg: Arc<Config>, path: PathBuf, rec: PairRecord, mut first: 
             Ok(s) => {
                 backoff = Duration::from_secs(1);
                 failures = 0;
-                serve(s, &short, &path, &cmds).await;
+                first = serve(s, &short, &path, &cmds).await;
             }
             Err(e) => {
                 failures += 1;
@@ -213,7 +213,7 @@ fn show_route(s: &Session, device: &str) {
 
 /// Serve one session until it ends. A new connection from the same device (a page reload,
 /// a network change) replaces it straight away rather than waiting for the old one to time out.
-async fn serve(s: Session, device: &str, path: &Path, cmds: &mpsc::Sender<Cmd>) {
+async fn serve(s: Session, device: &str, path: &Path, cmds: &mpsc::Sender<Cmd>) -> Option<Session> {
     let s = Arc::new(s);
     let ev = s.clone();
     let dev = device.to_string();
@@ -227,7 +227,7 @@ async fn serve(s: Session, device: &str, path: &Path, cmds: &mpsc::Sender<Cmd>) 
     let viewer = async {
         let Some((send, recv)) = s.accept().await else {
             debug!(device = %device, "the session stopped taking streams");
-            return;
+            return std::future::pending().await;
         };
         let (tx, rx) = mpsc::channel::<ToClient>(16);
         if cmds.send(Cmd::Connect { id, tx }).await.is_err() {
@@ -239,19 +239,6 @@ async fn serve(s: Session, device: &str, path: &Path, cmds: &mpsc::Sender<Cmd>) 
         }
         let _ = cmds.send(Cmd::Disconnect { id }).await;
     };
-    let replaced = async {
-        // The device is back on a new connection: drop this one so it can come in.
-        loop {
-            let Some(inc) = s.endpoint.accept().await else { return std::future::pending().await };
-            if let Ok(c) = inc.await {
-                if c.remote_id() == s.peer {
-                    c.close(2u32.into(), b"retry");
-                    return;
-                }
-                c.close(1u32.into(), b"not paired");
-            }
-        }
-    };
     let (route, rtt) = s.current_route();
     info!(device = %device, route = %route, rtt_ms = rtt.map(|d| d.as_millis() as u64).unwrap_or(0), "device connected");
     state::update(|st| {
@@ -261,14 +248,21 @@ async fn serve(s: Session, device: &str, path: &Path, cmds: &mpsc::Sender<Cmd>) 
     tokio::select! {
         _ = viewer => {}
         e = s.conn.closed() => debug!(device = %device, "session closed: {e}"),
-        _ = replaced => info!(device = %device, "device reconnected; replacing its old session"),
         _ = removed(path) => info!(device = %device, "pairing removed; disconnecting the device"),
     }
     debug!(device = %device, reason = ?s.conn.close_reason(), "session ending");
     let _ = cmds.send(Cmd::Disconnect { id }).await;
+    events.abort();
+    // HP2P keeps listening while a session runs: the same device connecting again (a page
+    // reload, a network change) ends this session and hands over the new connection.
+    if path.exists() {
+        if let Some(newer) = s.take_newer() {
+            info!(device = %device, "device reconnected; serving its new connection");
+            return Some(newer);
+        }
+    }
     s.conn.close(0u32.into(), b"bye");
     s.endpoint.close().await;
-    events.abort();
     state::update(|st| {
         if let Some(d) = st.devices.get_mut(device) {
             d.connected = false;
@@ -278,6 +272,7 @@ async fn serve(s: Session, device: &str, path: &Path, cmds: &mpsc::Sender<Cmd>) 
         }
     });
     info!(device = %device, "device disconnected");
+    None
 }
 
 async fn write_loop(mut send: SendStream, mut rx: mpsc::Receiver<ToClient>) -> Result<()> {

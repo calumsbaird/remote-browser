@@ -44,16 +44,16 @@ pub fn find_on_path(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(name)).find(|p| p.is_file())
 }
 
-/// The first GPU render node, e.g. /dev/dri/renderD128.
-pub fn render_node() -> Option<PathBuf> {
-    let mut nodes: Vec<PathBuf> = std::fs::read_dir("/dev/dri")
-        .ok()?
+/// The machine's GPU render nodes, e.g. /dev/dri/renderD128, in order.
+pub fn render_nodes() -> Vec<PathBuf> {
+    let Ok(dir) = std::fs::read_dir("/dev/dri") else { return vec![] };
+    let mut nodes: Vec<PathBuf> = dir
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with("renderD")).unwrap_or(false))
         .collect();
     nodes.sort();
-    nodes.into_iter().next()
+    nodes
 }
 
 /// A display the browser runs on, and what to set in the browser's environment to use it.

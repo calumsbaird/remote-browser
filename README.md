@@ -19,7 +19,7 @@ Networking comes from [HP2P (Happy 2P Eyeballs)](https://github.com/calumsbaird/
 
 ## Try it
 
-Building needs Rust, a C compiler, and the xkbcommon and pixman headers (`libxkbcommon-dev libpixman-1-dev` on Debian and Ubuntu). Running needs nothing else: the host has its own Wayland compositor and H.264 encoder built in, so the browser gets a display of its own.
+Building needs Rust, a C compiler, pkg-config, and the xkbcommon, pixman and GBM headers (`libxkbcommon-dev libpixman-1-dev libgbm-dev` on Debian and Ubuntu); VA-API, EGL and NVENC need no headers, as they are loaded when the host runs. Running needs nothing else: the host has its own Wayland compositor and H.264 encoder built in, so the browser gets a display of its own.
 
 | `--display` | What it uses |
 | --- | --- |
@@ -28,7 +28,18 @@ Building needs Rust, a C compiler, and the xkbcommon and pixman headers (`libxkb
 | `xvfb` | A private Xvfb display, if Xvfb is installed. |
 | `headless` | Chrome's own headless mode. Some sites treat it differently. |
 
-On the Wayland display the page is streamed as H.264 video, encoded in the host with [OpenH264](https://github.com/cisco/openh264) and decoded in the viewer with WebCodecs. On Xvfb, or where the viewer cannot decode it (WebCodecs needs https or localhost), the page is sent as JPEG frames.
+On the Wayland display the page is streamed as H.264 video and decoded in the viewer with WebCodecs. On Xvfb, or where the viewer cannot decode it (WebCodecs needs https or localhost), the page is sent as JPEG frames.
+
+The host uses the machine's GPU where it can, and falls back to software where it cannot, so a machine with no GPU still works:
+
+| | On the GPU | Fallback |
+| --- | --- | --- |
+| Drawing the display | OpenGL ES on a render node (`/dev/dri/renderD*`), with linux-dmabuf so the browser draws on the GPU too | pixman, in software; the browser draws in software |
+| Encoding the video | VA-API on Intel and AMD; NVENC on Nvidia | [OpenH264](https://github.com/cisco/openh264), in software |
+
+On a 2019 laptop (Intel UHD 630) playing 60 fps video, the GPU path shows 54 frames a second in the viewer for 57% of one CPU core, against 39 frames a second for 167% in software.
+
+For the GPU path the user running the host needs access to `/dev/dri/renderD*` (the `render` group, or a desktop login), and the GPU's drivers: Mesa for drawing on Intel and AMD, with `intel-media-va-driver` (Intel, Broadwell and later) or Mesa's VA-API driver (`mesa-va-drivers`, AMD) for encoding; on Nvidia, the proprietary driver 470 or later, whose `libnvidia-encode` and `libcuda` NVENC loads. VA-API and NVENC are loaded when the host starts encoding, so a host built on one machine runs on another without them. `RB_GPU=/dev/dri/renderD129` picks the GPU to draw on (`none` draws in software), and `RB_ENCODER=vaapi`, `nvenc` or `software` picks the encoder; the log says which are in use.
 
 The browser is the Chrome or Chromium installed on the machine. Where there is none, the host downloads Chrome for Testing into `~/.cache/remote-browser` on first run, as Puppeteer and Playwright do (`--no-download` turns that off).
 

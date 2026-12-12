@@ -37,11 +37,15 @@ PAIRING (HP2P: reach this host from any device, peer to peer):
 DISPLAY:
   The host has its own Wayland compositor and H.264 encoder built in, so the browser
   gets a private display off your desktop and the page streams as video with nothing
-  else installed. Xvfb is the fallback; on it, or with --no-video, the page is sent
-  as JPEG frames.
+  else installed. Both use the GPU where they can (OpenGL ES; VA-API or NVENC) and
+  software where they cannot. Xvfb is the fallback; on it, or with --no-video, the
+  page is sent as JPEG frames.
 
 ENVIRONMENT:
   RB_NO_SANDBOX=1    Pass --no-sandbox to the browser (only where the sandbox cannot run)
+  RB_GPU=PATH        GPU render node to draw on, e.g. /dev/dri/renderD129; none draws in
+                     software [default: the first that works]
+  RB_ENCODER=NAME    Video encoder: vaapi, nvenc or software [default: the GPU's, else software]
   RUST_LOG           Log level, e.g. rb_host=debug
 ";
 

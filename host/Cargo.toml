@@ -20,8 +20,11 @@ hp2p.workspace = true
 # Only for the stream types of an HP2P session; HP2P picks the features.
 iroh = { version = "=1.7.0", default-features = false }
 libc = "0.2"
+# VA-API and NVENC are loaded when an encoder starts, so the host runs where they are missing.
+libloading = "0.8"
 openh264 = "0.9"
-smithay = { version = "0.7", default-features = false, features = ["wayland_frontend", "desktop", "renderer_pixman"] }
+# GLES on a GPU render node (EGL on GBM), with pixman as the fallback where there is none.
+smithay = { version = "0.7", default-features = false, features = ["wayland_frontend", "desktop", "renderer_pixman", "renderer_gl", "backend_gbm", "backend_egl"] }
 qrcode = { version = "0.14", default-features = false }
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }

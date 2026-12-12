@@ -5,21 +5,30 @@
 //! memory and kept as the latest frame, which the video encoder reads. The output is sized
 //! to the viewer, so the browser's window is exactly the page the viewer sees.
 //!
-//! This build draws in software (pixman). Chrome draws its own pixels and hands them over
-//! in shared memory, so the compositor mostly copies them.
-use std::path::PathBuf;
+//! It draws with OpenGL ES on a GPU render node (/dev/dri/renderD*) where there is one, and
+//! offers linux-dmabuf, so Chrome draws on the GPU too and hands its pictures over as GPU
+//! buffers. With no usable GPU it draws in software (pixman), and Chrome hands its pixels
+//! over in shared memory. `RB_GPU` picks the render node, or `none` for software.
+use std::fs::File;
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
+use smithay::backend::allocator::dmabuf::Dmabuf;
+use smithay::backend::allocator::gbm::GbmDevice;
 use smithay::backend::allocator::Fourcc;
+use smithay::backend::drm::DrmDeviceFd;
+use smithay::backend::egl::{EGLContext, EGLDisplay};
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
+use smithay::backend::renderer::gles::{GlesRenderbuffer, GlesRenderer};
 use smithay::backend::renderer::pixman::PixmanRenderer;
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
-use smithay::backend::renderer::{Bind, Offscreen};
+use smithay::backend::renderer::{Bind, ExportMem, ImportDma, Offscreen};
 use smithay::desktop::{space::render_output, PopupKind, PopupManager, Space, Window};
 use smithay::input::{keyboard::XkbConfig, Seat, SeatHandler, SeatState};
 use smithay::output::{Mode as OutputMode, Output, PhysicalProperties, Scale, Subpixel};
@@ -33,21 +42,22 @@ use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
 use smithay::reexports::wayland_server::protocol::{wl_buffer, wl_seat, wl_surface::WlSurface};
 use smithay::reexports::wayland_server::{Client, Display, DisplayHandle, ListeningSocket};
-use smithay::utils::{Serial, Size, Transform, SERIAL_COUNTER};
+use smithay::utils::{DeviceFd, Rectangle, Serial, Size, Transform, SERIAL_COUNTER};
 use smithay::wayland::buffer::BufferHandler;
+use smithay::wayland::dmabuf::{DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
 use smithay::wayland::compositor::{
     get_parent, is_sync_subsurface, send_surface_state, with_states, CompositorClientState, CompositorHandler, CompositorState,
 };
 use smithay::wayland::fractional_scale::{with_fractional_scale, FractionalScaleHandler, FractionalScaleManagerState};
 use smithay::wayland::output::{OutputHandler, OutputManagerState};
 use smithay::wayland::shell::xdg::decoration::{XdgDecorationHandler, XdgDecorationState};
-use smithay::wayland::shell::xdg::{PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState};
+use smithay::wayland::shell::xdg::{PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState, XdgToplevelSurfaceData};
 use smithay::wayland::selection::data_device::{ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler};
 use smithay::wayland::selection::SelectionHandler;
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::wayland::viewporter::ViewporterState;
 use smithay::{
-    delegate_compositor, delegate_data_device, delegate_fractional_scale, delegate_output, delegate_seat, delegate_shm, delegate_viewporter,
+    delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_fractional_scale, delegate_output, delegate_seat, delegate_shm, delegate_viewporter,
     delegate_xdg_decoration, delegate_xdg_shell,
 };
 use tracing::{debug, info, warn};
@@ -138,13 +148,16 @@ impl Compositor {
             f.closed.store(true, Ordering::Relaxed);
             f.wake();
         })?;
-        let stop = match ready_rx.recv_timeout(Duration::from_secs(10)) {
+        let (stop, gpu) = match ready_rx.recv_timeout(Duration::from_secs(10)) {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => return Err(e),
             Err(_) => bail!("the compositor did not start"),
         };
-        info!(dir = %runtime_dir.display(), "started a private Wayland display (software rendering)");
-        Ok(Compositor { runtime_dir, wayland_display, gpu: None, frames, cmds, stop, thread: Some(thread) })
+        match &gpu {
+            Some(g) => info!(dir = %runtime_dir.display(), gpu = %g.display(), "started a private Wayland display on the GPU"),
+            None => info!(dir = %runtime_dir.display(), "started a private Wayland display (software rendering)"),
+        }
+        Ok(Compositor { runtime_dir, wayland_display, gpu, frames, cmds, stop, thread: Some(thread) })
     }
 
     /// Size the output to the viewer: `width`×`height` CSS pixels at `scale` device pixels each.
@@ -194,6 +207,10 @@ struct State {
     _viewporter: ViewporterState,
     _decoration: XdgDecorationState,
     _fractional: FractionalScaleManagerState,
+    dmabuf: DmabufState,
+    renderer: Renderer,
+    /// The browser has handed over a GPU buffer.
+    dmabuf_seen: bool,
     space: Space<Window>,
     popups: PopupManager,
     output: Output,
@@ -210,6 +227,16 @@ impl State {
     fn logical_size(&self) -> Size<i32, smithay::utils::Logical> {
         let mode = self.output.current_mode().unwrap();
         mode.size.to_f64().to_logical(self.scale).to_i32_round()
+    }
+
+    /// Whether a new window is the browser's own UI rather than a browser window: it has no
+    /// app id while another window is already shown. Chrome gives its windows an app id
+    /// (google-chrome, chromium) and its bubbles none. The first window is always shown.
+    fn is_browser_ui(&self, t: &ToplevelSurface) -> bool {
+        let app_id = with_states(t.wl_surface(), |st| st.data_map.get::<XdgToplevelSurfaceData>().and_then(|d| d.lock().unwrap().app_id.clone()));
+        t.parent().is_none()
+            && app_id.unwrap_or_default().is_empty()
+            && self.space.elements().any(|w| w.toplevel().map(|o| o.wl_surface() != t.wl_surface() && o.is_initial_configure_sent()).unwrap_or(false))
     }
 
     fn window_for(&self, surface: &WlSurface) -> Option<Window> {
@@ -266,7 +293,7 @@ fn run(
     frames: Arc<Frames>,
     width: u32,
     height: u32,
-    ready: std::sync::mpsc::Sender<Result<LoopSignal>>,
+    ready: std::sync::mpsc::Sender<Result<(LoopSignal, Option<PathBuf>)>>,
 ) -> Result<()> {
     let mut event_loop: EventLoop<State> = EventLoop::try_new()?;
     let display: Display<State> = Display::new()?;
@@ -282,6 +309,16 @@ fn run(
     seat.add_keyboard(XkbConfig::default(), 600, 25).map_err(|e| anyhow!("keyboard: {e:?}"))?;
     seat.add_pointer();
 
+    let (renderer, gpu) = open_renderer();
+    let mut dmabuf = DmabufState::new();
+    let mut _dmabuf_global = None;
+    if let (Renderer::Gles(r), Some((_, dev))) = (&renderer, &gpu) {
+        // Feedback names the device, so the browser allocates its buffers on the same GPU.
+        let formats = r.dmabuf_formats();
+        let feedback = DmabufFeedbackBuilder::new(*dev, formats).build().context("dmabuf feedback")?;
+        _dmabuf_global = Some(dmabuf.create_global_with_default_feedback::<State>(&dh, &feedback));
+    }
+
     let mut state = State {
         compositor: CompositorState::new::<State>(&dh),
         xdg_shell: XdgShellState::new::<State>(&dh),
@@ -293,6 +330,9 @@ fn run(
         _viewporter: ViewporterState::new::<State>(&dh),
         _decoration: XdgDecorationState::new::<State>(&dh),
         _fractional: FractionalScaleManagerState::new::<State>(&dh),
+        dmabuf,
+        renderer,
+        dmabuf_seen: false,
         space: Space::default(),
         popups: PopupManager::default(),
         output: output.clone(),
@@ -331,14 +371,13 @@ fn run(
     .map_err(|e| anyhow!("{e}"))?;
 
     // The drawing target is kept between frames, so only what changed is drawn again.
-    let mut renderer = PixmanRenderer::new().map_err(|e| anyhow!("pixman: {e}"))?;
     let mut damage = OutputDamageTracker::from_output(&output);
-    let mut target: Option<(Size<i32, smithay::utils::Buffer>, pixman::Image<'static, 'static>)> = None;
+    let mut target = Target::None;
     let mut seq = 0u64;
     h.insert_source(Timer::from_duration(TICK), move |_, _, state| {
         if state.dirty {
             state.dirty = false;
-            match draw(state, &mut renderer, &mut damage, &mut target) {
+            match draw(state, &mut damage, &mut target) {
                 Ok(Some((w, h, bgra))) => {
                     seq += 1;
                     frames.publish(Frame { seq, width: w, height: h, bgra: Arc::new(bgra) });
@@ -358,7 +397,7 @@ fn run(
     })
     .map_err(|e| anyhow!("{e}"))?;
 
-    let _ = ready.send(Ok(event_loop.get_signal()));
+    let _ = ready.send(Ok((event_loop.get_signal(), gpu.map(|(p, _)| p))));
     event_loop.run(None, &mut state, |state| {
         state.space.refresh();
         state.popups.cleanup();
@@ -367,48 +406,116 @@ fn run(
     Ok(())
 }
 
-/// Draw the output into memory. Returns the picture if anything on it changed.
-fn draw(
-    state: &mut State,
-    renderer: &mut PixmanRenderer,
-    damage: &mut OutputDamageTracker,
-    target: &mut Option<(Size<i32, smithay::utils::Buffer>, pixman::Image<'static, 'static>)>,
-) -> Result<Option<(u32, u32, Vec<u8>)>> {
-    let size = state.output.current_mode().unwrap().size;
-    let bsize: Size<i32, smithay::utils::Buffer> = (size.w, size.h).into();
-    let mut age = 1;
-    if target.as_ref().map(|(s, _)| *s != bsize).unwrap_or(true) {
-        let img = renderer.create_buffer(Fourcc::Argb8888, bsize).map_err(|e| anyhow!("{e}"))?;
-        *target = Some((bsize, img));
-        age = 0;
-    }
-    let (_, img) = target.as_mut().unwrap();
-    {
-        let mut fb = renderer.bind(img).map_err(|e| anyhow!("{e}"))?;
-        let r = render_output::<_, WaylandSurfaceRenderElement<PixmanRenderer>, _, _>(
-            &state.output,
-            renderer,
-            &mut fb,
-            1.0,
-            age,
-            [&state.space],
-            &[],
-            damage,
-            [1.0, 1.0, 1.0, 1.0],
-        )
-        .map_err(|e| anyhow!("{e:?}"))?;
-        if r.damage.is_none() && age != 0 {
-            return Ok(None);
+// One for the compositor's life, so its size does not matter.
+#[allow(clippy::large_enum_variant)]
+enum Renderer {
+    Gles(GlesRenderer),
+    Pixman(PixmanRenderer),
+}
+
+/// Open a GPU to draw on: `RB_GPU` if set, else the first render node that works. Without
+/// one, draw in software. Returns the renderer, and the GPU's path and device number.
+fn open_renderer() -> (Renderer, Option<(PathBuf, libc::dev_t)>) {
+    let nodes = match std::env::var_os("RB_GPU") {
+        Some(v) if v == "none" => vec![],
+        Some(v) => vec![PathBuf::from(v)],
+        None => crate::display::render_nodes(),
+    };
+    for node in nodes {
+        match open_gles(&node) {
+            Ok((r, dev)) => return (Renderer::Gles(r), Some((node, dev))),
+            Err(e) => info!(gpu = %node.display(), "cannot draw on this GPU: {e:#}"),
         }
     }
-    let (w, h, stride) = (img.width(), img.height(), img.stride());
-    // SAFETY: the image is `stride`×`h` bytes and nothing else uses it while we read.
-    let data = unsafe { std::slice::from_raw_parts(img.data() as *const u8, stride * h) };
-    let mut out = Vec::with_capacity(w * h * 4);
-    for row in data.chunks_exact(stride) {
-        out.extend_from_slice(&row[..w * 4]);
+    (Renderer::Pixman(PixmanRenderer::new().expect("pixman")), None)
+}
+
+fn open_gles(node: &Path) -> Result<(GlesRenderer, libc::dev_t)> {
+    let file = File::options().read(true).write(true).open(node).with_context(|| format!("opening {}", node.display()))?;
+    let fd = DrmDeviceFd::new(DeviceFd::from(OwnedFd::from(file)));
+    let dev = fd.dev_id().context("device number")?;
+    let gbm = GbmDevice::new(fd).context("GBM")?;
+    // SAFETY: the GBM device lives as long as the EGL display, which keeps it.
+    let display = unsafe { EGLDisplay::new(gbm) }.map_err(|e| anyhow!("EGL: {e}"))?;
+    let context = EGLContext::new(&display).map_err(|e| anyhow!("EGL context: {e}"))?;
+    // SAFETY: the context is new and used only by this renderer, on this thread.
+    let renderer = unsafe { GlesRenderer::new(context) }.map_err(|e| anyhow!("GLES: {e}"))?;
+    Ok((renderer, dev))
+}
+
+/// Where the output is drawn, kept between frames.
+enum Target {
+    None,
+    Gles(Size<i32, smithay::utils::Buffer>, GlesRenderbuffer),
+    Pixman(Size<i32, smithay::utils::Buffer>, pixman::Image<'static, 'static>),
+}
+
+/// Draw the output into memory. Returns the picture (BGRA) if anything on it changed.
+fn draw(state: &mut State, damage: &mut OutputDamageTracker, target: &mut Target) -> Result<Option<(u32, u32, Vec<u8>)>> {
+    let size = state.output.current_mode().unwrap().size;
+    let bsize: Size<i32, smithay::utils::Buffer> = (size.w, size.h).into();
+    let (output, space) = (&state.output, &state.space);
+    let clear = [1.0, 1.0, 1.0, 1.0];
+    match &mut state.renderer {
+        Renderer::Gles(r) => {
+            let mut age = 1;
+            if !matches!(target, Target::Gles(s, _) if *s == bsize) {
+                let rb: GlesRenderbuffer = r.create_buffer(Fourcc::Abgr8888, bsize).map_err(|e| anyhow!("{e}"))?;
+                *target = Target::Gles(bsize, rb);
+                age = 0;
+            }
+            let Target::Gles(_, rb) = target else { unreachable!() };
+            let mut fb = r.bind(rb).map_err(|e| anyhow!("{e}"))?;
+            let res = render_output::<_, WaylandSurfaceRenderElement<GlesRenderer>, _, _>(output, r, &mut fb, 1.0, age, [space], &[], damage, clear)
+                .map_err(|e| anyhow!("{e:?}"))?;
+            if res.damage.is_none() && age != 0 {
+                return Ok(None);
+            }
+            let rect = Rectangle::from_size(bsize);
+            // Read back as BGRA where the driver can (GL_EXT_read_format_bgra), else RGBA and swap.
+            let (map, swap) = match r.copy_framebuffer(&fb, rect, Fourcc::Argb8888) {
+                Ok(m) => (m, false),
+                Err(_) => (r.copy_framebuffer(&fb, rect, Fourcc::Abgr8888).map_err(|e| anyhow!("reading back: {e}"))?, true),
+            };
+            drop(fb);
+            // The mapping says flipped, as GL reads bottom row first, but smithay draws offscreen
+            // targets upside down in GL's terms, so the rows come back top first.
+            let data = r.map_texture(&map).map_err(|e| anyhow!("reading back: {e}"))?;
+            let (w, h) = (size.w as usize, size.h as usize);
+            let mut out = data[..w * h * 4].to_vec();
+            if swap {
+                for px in out.as_chunks_mut::<4>().0 {
+                    px.swap(0, 2);
+                }
+            }
+            Ok(Some((w as u32, h as u32, out)))
+        }
+        Renderer::Pixman(r) => {
+            let mut age = 1;
+            if !matches!(target, Target::Pixman(s, _) if *s == bsize) {
+                let img = r.create_buffer(Fourcc::Argb8888, bsize).map_err(|e| anyhow!("{e}"))?;
+                *target = Target::Pixman(bsize, img);
+                age = 0;
+            }
+            let Target::Pixman(_, img) = target else { unreachable!() };
+            {
+                let mut fb = r.bind(img).map_err(|e| anyhow!("{e}"))?;
+                let res = render_output::<_, WaylandSurfaceRenderElement<PixmanRenderer>, _, _>(output, r, &mut fb, 1.0, age, [space], &[], damage, clear)
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                if res.damage.is_none() && age != 0 {
+                    return Ok(None);
+                }
+            }
+            let (w, h, stride) = (img.width(), img.height(), img.stride());
+            // SAFETY: the image is `stride`×`h` bytes and nothing else uses it while we read.
+            let data = unsafe { std::slice::from_raw_parts(img.data() as *const u8, stride * h) };
+            let mut out = Vec::with_capacity(w * h * 4);
+            for row in data.chunks_exact(stride) {
+                out.extend_from_slice(&row[..w * 4]);
+            }
+            Ok(Some((w as u32, h as u32, out)))
+        }
     }
-    Ok(Some((w as u32, h as u32, out)))
 }
 
 impl BufferHandler for State {
@@ -436,6 +543,24 @@ impl CompositorHandler for State {
                 if root == *surface {
                     let t = w.toplevel().unwrap();
                     if !t.is_initial_configure_sent() {
+                        if self.is_browser_ui(t) {
+                            // A bubble of the browser's own, such as "Can't update Chrome". The
+                            // viewer's input goes to the page, so nothing could close it: leave
+                            // it off the output, at its own size, and keep the keyboard on the page.
+                            let title = with_states(surface, |st| {
+                                st.data_map.get::<XdgToplevelSurfaceData>().and_then(|d| d.lock().unwrap().title.clone())
+                            });
+                            info!(title = title.as_deref().unwrap_or(""), "the browser opened a window of its own; not shown in the viewer");
+                            self.space.unmap_elem(&w);
+                            t.with_pending_state(|s| {
+                                s.states.unset(xdg_toplevel::State::Fullscreen);
+                                s.states.unset(xdg_toplevel::State::Activated);
+                                s.size = None;
+                            });
+                            t.send_configure();
+                            self.dirty = true;
+                            return;
+                        }
                         self.send_scale(&w);
                         t.send_configure();
                     } else {
@@ -462,6 +587,7 @@ impl XdgShellHandler for State {
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         let size = self.logical_size();
+
         surface.with_pending_state(|s| {
             s.states.set(xdg_toplevel::State::Fullscreen);
             s.states.set(xdg_toplevel::State::Activated);
@@ -552,6 +678,28 @@ impl XdgDecorationHandler for State {
     }
 }
 
+impl DmabufHandler for State {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.dmabuf
+    }
+
+    fn dmabuf_imported(&mut self, _global: &DmabufGlobal, dmabuf: Dmabuf, notifier: ImportNotifier) {
+        let ok = match &mut self.renderer {
+            Renderer::Gles(r) => r.import_dmabuf(&dmabuf, None).map_err(|e| debug!("dmabuf import: {e}")).is_ok(),
+            Renderer::Pixman(_) => false,
+        };
+        if ok {
+            if !self.dmabuf_seen {
+                self.dmabuf_seen = true;
+                info!("the browser draws on the GPU (linux-dmabuf)");
+            }
+            let _ = notifier.successful::<State>();
+        } else {
+            notifier.failed();
+        }
+    }
+}
+
 impl FractionalScaleHandler for State {
     fn new_fractional_scale(&mut self, surface: WlSurface) {
         let scale = self.scale;
@@ -568,3 +716,4 @@ delegate_output!(State);
 delegate_viewporter!(State);
 delegate_xdg_decoration!(State);
 delegate_fractional_scale!(State);
+delegate_dmabuf!(State);

@@ -66,6 +66,10 @@ jobs:
     # Ubuntu 20.04 has glibc 2.31 and its archive is still served (Debian 11's security archive
     # has moved since its support ended), so the build runs on any newer Linux.
     container: ubuntu:20.04
+    env:
+      # The runner's HOME in a container isn't root's, which rustup refuses; pin its folders.
+      CARGO_HOME: /root/.cargo
+      RUSTUP_HOME: /root/.rustup
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -77,8 +81,8 @@ jobs:
           export DEBIAN_FRONTEND=noninteractive
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates curl pkg-config g++ libc6-dev binutils libxkbcommon-dev libpixman-1-dev libgbm-dev
-          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          curl -fsSL https://sh.rustup.rs | HOME=/root sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
       - name: Build and package
         run: ./scripts/package-host.sh
       - name: Check the binary

@@ -120,12 +120,14 @@ async fn host_process() {
     }
 }
 
+type Streams = (iroh::endpoint::SendStream, iroh::endpoint::RecvStream);
+
 /// Open the viewer's stream on a session and say hello on it.
-async fn say_hello(s: &::hp2p::Session) -> (iroh::endpoint::SendStream, iroh::endpoint::RecvStream) {
-    let (mut send, recv) = s.open().await.expect("open a stream");
+async fn say_hello(s: &::hp2p::Session) -> anyhow::Result<Streams> {
+    let (mut send, recv) = s.open().await?;
     let hello = ToHost::Hello { version: rb_proto::VERSION, width: 640, height: 480, scale: 1.0, video: false };
-    send.write_all(&rb_proto::frame(&hello)).await.expect("send hello");
-    (send, recv)
+    send.write_all(&rb_proto::frame(&hello)).await?;
+    Ok((send, recv))
 }
 
 async fn close(s: ::hp2p::Session) {
@@ -133,11 +135,37 @@ async fn close(s: ::hp2p::Session) {
     s.endpoint.close().await;
 }
 
-async fn reconnect(record: &::hp2p::PairRecord) -> ::hp2p::Session {
-    tokio::time::timeout(WAIT, ::hp2p::reconnect(::hp2p::Options::new(""), record))
-        .await
-        .expect("reconnect timed out")
-        .expect("reconnect")
+/// Come back with no code, as the web client does: reconnect, say hello, and start again
+/// if the attempt fails or the host closes the session (it asks a device to retry when the
+/// device's old session is still open). Returns once the host has the hello.
+async fn come_back(record: &::hp2p::PairRecord, host: &mut Host) -> (::hp2p::Session, Streams, String) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while tokio::time::Instant::now() < deadline {
+        let s = match ::hp2p::reconnect(::hp2p::Options::new(""), record).await {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("device: couldn't reach the host: {e:#}");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+        };
+        let Ok(streams) = say_hello(&s).await else {
+            close(s).await;
+            continue;
+        };
+        let id = tokio::select! {
+            id = host.hello() => Some(id),
+            _ = s.conn.closed() => None,
+        };
+        match id {
+            Some(id) => return (s, streams, id),
+            None => {
+                eprintln!("device: the host closed the session; reconnecting");
+                close(s).await;
+            }
+        }
+    }
+    panic!("the device didn't get back to the host in time");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -157,33 +185,26 @@ async fn device_reconnects_after_either_end_restarts() {
     let code = host.next("CODE", WAIT).await;
     let s = tokio::time::timeout(WAIT, ::hp2p::join(::hp2p::Options::new(worker.clone()), &code)).await.expect("pairing timed out").expect("pair");
     let record = s.pair_record();
-    let _streams = say_hello(&s).await;
+    let _first_streams = say_hello(&s).await.expect("say hello");
     let first = host.hello().await;
     assert_eq!(hp2p::load(&dir).len(), 1, "the host saved the pairing");
 
     // 1. The device restarts (a page reload, a phone waking up): it comes back with no code.
     close(s).await;
-    let s = reconnect(&record).await;
-    let _streams = say_hello(&s).await;
-    let second = host.hello().await;
+    let (s, streams, second) = come_back(&record, &mut host).await;
     assert_ne!(first, second);
 
     // 2. The device comes back while its old session still looks open to the host.
-    let s2 = reconnect(&record).await;
-    let _streams2 = say_hello(&s2).await;
-    let third = host.hello().await;
+    let (s2, streams2, third) = come_back(&record, &mut host).await;
     assert_ne!(second, third);
-    drop(_streams);
-    drop(_streams2);
+    drop((streams, streams2));
     close(s).await;
     close(s2).await;
 
     // 3. The host restarts: it reads the saved pairing and the device reconnects to it.
     drop(host);
     let mut host = Host::start(&worker, &dir);
-    let s = reconnect(&record).await;
-    let _streams = say_hello(&s).await;
-    host.hello().await;
+    let (s, _streams, _) = come_back(&record, &mut host).await;
 
     // 4. Forgetting the device stops the host waiting for it.
     let short = hp2p::short_id(&hp2p::load(&dir).pop().expect("a saved pairing").1.peer);

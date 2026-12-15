@@ -122,6 +122,9 @@ pub fn status(args: &Args) -> Result<i32> {
             _ if s.pairing_off => println!("Pairing: off (started with --no-pair or --no-hp2p)."),
             _ => println!("Pairing code: getting a new one."),
         }
+        if !s.browsers.is_empty() {
+            println!("Browsers running, by profile: {}.", s.browsers.join(", "));
+        }
     }
     let devices = listed(args, s.as_ref());
     if devices.is_empty() {

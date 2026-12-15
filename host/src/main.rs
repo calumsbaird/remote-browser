@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
-use rb_host::{cdp::Cdp, chrome, display::Mode, driver, hp2p, launch, server, state};
+use rb_host::{chrome, display::Mode, hp2p, hub, profiles, server, state};
 use tracing::{info, warn};
 
 mod commands;
@@ -32,11 +32,14 @@ START OPTIONS (rb-host [run] [OPTIONS]):
   --save             Remember these options: plain `rb-host` (and the service) uses them
   --listen ADDR      Address to serve on [default: 127.0.0.1:8080]
   --browser NAME     The browser to run: chrome, chromium, edge, brave or vivaldi (the one
-                     installed), or its path. With --save it stays the default
+                     installed), or its path, for profiles that name none (a profile made in
+                     the client can name another). With --save it stays the default
                      [default: the first installed of those, in that order, else
                      Chrome for Testing, downloaded into ~/.cache/remote-browser]
   --no-download      Never download Chrome; fail if none is installed
-  --profile DIR      Browser profile folder [default: ~/.local/share/remote-browser/profile]
+  --profile DIR      The Default profile's folder [default: ~/.local/share/remote-browser/profile].
+                     Other profiles, made from the client's start page, each run a browser of
+                     their own, in folders under ~/.local/share/remote-browser/profiles/
   --display MODE     Where the browser draws: auto, wayland, xvfb or headless [default: auto]
                      auto picks the built-in Wayland display, then Xvfb, then headless
   --headless         Same as --display headless
@@ -53,7 +56,8 @@ START OPTIONS (rb-host [run] [OPTIONS]):
 
 FILES:
   ~/.config/remote-browser/host.conf   Saved options, one per line (`listen 0.0.0.0:8080`)
-  ~/.local/share/remote-browser/       Browser profile and pairings (private keys: yours only)
+  ~/.local/share/remote-browser/       Browser profiles (profiles.json lists them) and pairings
+                                       (private keys: yours only)
   ~/.local/state/remote-browser/       What `status` and `pair` read from the running host
 
 DISPLAY:
@@ -311,39 +315,28 @@ async fn run(args: Args, given: &[String]) -> Result<()> {
         state::update(|s| s.pairing_off = true);
     }
 
-    // Keep the browser (and its display) alive until we exit; dropping it stops them.
-    let started = async {
-        match &args.cdp {
-            Some(url) => {
-                let (cdp, events) = Cdp::connect(url).await?;
-                Ok((None, cdp, events))
-            }
-            None => {
-                let (r, cdp, events) = launch::launch(&launch::Launch {
-                    browser: args.browser.clone(),
-                    profile: args.profile.clone(),
-                    display: args.display,
-                    download: args.download,
-                    width: 1280,
-                    height: 800,
-                })
-                .await
-                .context("the browser didn't start (`rb-host doctor` checks what it needs)")?;
-                Ok::<_, anyhow::Error>((Some(r), cdp, events))
-            }
-        }
-    }
-    .await;
-    let (running, cdp, events) = match started {
-        Ok(x) => x,
+    // A browser for each profile that is open; the default one starts now, so a browser that
+    // can't start says so at once. Dropping the hub stops them all, with their displays.
+    let cfg = hub::Config {
+        profiles: profiles::Profiles::load(&data_dir(), args.profile.clone()),
+        browser: args.browser.clone(),
+        display: args.display,
+        download: args.download,
+        cdp: args.cdp.clone(),
+        quality: args.quality,
+        video: args.video,
+        width: 1280,
+        height: 800,
+    };
+    let hub = match hub::Hub::start(cfg).await.context("the browser didn't start (`rb-host doctor` checks what it needs)") {
+        Ok(h) => h,
         Err(e) => {
             state::stopped();
             return Err(e);
         }
     };
-    let output = running.as_ref().and_then(|r| r.compositor());
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(256);
-    let drive = driver::run(cdp, events, cmd_rx, driver::Options { jpeg_quality: args.quality, output, video: args.video });
+    let drive = hub.run(cmd_rx);
 
     let token = args.token.clone().unwrap_or_else(random_token);
     let addr = listener.local_addr()?;
@@ -370,7 +363,7 @@ async fn run(args: Args, given: &[String]) -> Result<()> {
     let serve = axum::serve(listener, app);
 
     let result = tokio::select! {
-        r = drive => r.context("browser driver stopped"),
+        r = drive => r.context("the browsers stopped"),
         r = serve => r.context("server stopped"),
         r = peer => r.context("pairing stopped"),
         s = stop_signal() => {
@@ -379,7 +372,6 @@ async fn run(args: Args, given: &[String]) -> Result<()> {
         }
     };
     state::stopped();
-    drop(running);
     result
 }
 

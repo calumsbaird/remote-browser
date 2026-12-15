@@ -57,6 +57,22 @@ pub fn all_installed() -> Vec<(&'static str, &'static str, PathBuf)> {
     KINDS.iter().filter_map(|(k, label, names, paths)| find_kind(names, paths).map(|p| (*k, *label, p))).collect()
 }
 
+/// What to call a browser: "Brave" for a name or a path where Brave is installed, else the file's name.
+pub fn label(browser: &str) -> String {
+    let key = browser.to_ascii_lowercase();
+    if let Some((_, label, _, _)) = KINDS.iter().find(|(k, _, names, _)| *k == key || names.contains(&key.as_str())) {
+        return label.to_string();
+    }
+    let path = Path::new(browser);
+    if is_downloaded(path) {
+        return "Chrome for Testing".into();
+    }
+    if let Some((_, label, _, _)) = KINDS.iter().find(|(_, _, names, paths)| find_kind(names, paths).as_deref() == Some(path)) {
+        return label.to_string();
+    }
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| browser.to_string())
+}
+
 /// What `--browser` names: a browser by name (chrome, chromium, edge, brave, vivaldi), or a path.
 pub fn resolve(given: &str) -> Result<PathBuf> {
     if given.contains('/') {

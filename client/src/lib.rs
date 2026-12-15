@@ -2,6 +2,7 @@
 mod group;
 mod key;
 mod mirror;
+mod start;
 mod tabs;
 mod transport;
 
@@ -62,6 +63,17 @@ struct App {
     want_url: RefCell<Option<String>>,
     /// The host knows about native tabs (it sent [`ToClient::Tab`]).
     tabbed: Cell<bool>,
+    /// The profile this native tab's remote tab is in (also in sessionStorage). `None`: the
+    /// host's default, or a host that predates profiles.
+    profile: RefCell<Option<String>>,
+    /// The host's profiles, browsers and open tabs, once it has said ([`ToClient::Browsers`]).
+    browsers: RefCell<Option<rb_proto::Browsers>>,
+    /// The host's default profile.
+    default_profile: RefCell<String>,
+    /// Connected with no tab to show: waiting to hear whether the host has a start page to offer.
+    deciding: Cell<bool>,
+    /// A profile made on the start page, to open once the host lists it.
+    pending_new: RefCell<Option<String>>,
 }
 
 /// What the mirror needs from the app. Weak, so the two don't keep each other alive.
@@ -202,6 +214,11 @@ pub fn start() -> Result<(), JsValue> {
         tab: RefCell::new(None),
         want_url: RefCell::new(None),
         tabbed: Cell::new(false),
+        profile: RefCell::new(None),
+        browsers: RefCell::new(None),
+        default_profile: RefCell::new(String::new()),
+        deciding: Cell::new(false),
+        pending_new: RefCell::new(None),
     });
     let frame: HtmlIFrameElement = el(&doc, "mirror")?;
     *app.mirror.borrow_mut() = Some(MirrorView::new(win.clone(), frame, Rc::new(MirrorSink(Rc::downgrade(&app)))));
@@ -229,6 +246,11 @@ pub fn start() -> Result<(), JsValue> {
     }
     *app.tab.borrow_mut() = hash.tab.clone().or_else(|| session.as_ref().and_then(|ss| ss.get_item(TAB_KEY).ok().flatten()));
     *app.want_url.borrow_mut() = hash.url.clone();
+    // The profile: the address's (#p=NAME), else the one this native tab showed before a reload.
+    if let (Some(p), Some(ss)) = (&hash.profile, &session) {
+        let _ = ss.set_item(PROFILE_KEY, p);
+    }
+    *app.profile.borrow_mut() = hash.profile.clone().or_else(|| session.as_ref().and_then(|ss| ss.get_item(PROFILE_KEY).ok().flatten()));
     // The address shows the page from here on; the token and tab go.
     if hash.token.is_some() || hash.tab.is_some() {
         if let Ok(h) = win.history() {
@@ -245,6 +267,7 @@ pub fn start() -> Result<(), JsValue> {
     app.clone().wire_input();
     app.clone().wire_toolbar()?;
     app.clone().wire_handle()?;
+    app.clone().wire_start()?;
 
     app.clone().wire_pairing()?;
     if !token.is_empty() {
@@ -327,15 +350,19 @@ const PAIR_KEY: &str = "rb.pair";
 const TOKEN_KEY: &str = "rb.token";
 /// The remote tab a native tab shows, in sessionStorage.
 const TAB_KEY: &str = "rb.tab";
+/// The profile that tab is in, in sessionStorage.
+const PROFILE_KEY: &str = "rb.profile";
 
 /// What the address's hash says. `#/https://example.com` is the page to show; otherwise
-/// `#key=value&…` with `t` (the local token), `pair` (an invite code) and `tab` (a remote tab).
+/// `#key=value&…` with `t` (the local token), `pair` (an invite code), `tab` (a remote tab) and
+/// `p` (the profile it is in): `#p=Work&/https://…` opens the page in the profile Work.
 #[derive(Default, Debug, PartialEq)]
 struct Hash {
     url: Option<String>,
     token: Option<String>,
     pair: Option<String>,
     tab: Option<String>,
+    profile: Option<String>,
 }
 
 impl Hash {
@@ -359,6 +386,7 @@ impl Hash {
                 "t" => out.token = Some(v),
                 "pair" => out.pair = Some(v),
                 "tab" => out.tab = Some(v),
+                "p" => out.profile = Some(v),
                 _ => {}
             }
         }
@@ -505,7 +533,9 @@ impl App {
     fn set_address(&self, url: &str, index: u32) {
         let (Ok(h), loc) = (self.win.history(), self.win.location()) else { return };
         let base = format!("{}{}", loc.pathname().unwrap_or_default(), loc.search().unwrap_or_default());
-        let to = if url.is_empty() || url == "about:blank" { base } else { format!("{base}#/{url}") };
+        // The profile, where it is not the default one, so a bookmark opens there too.
+        let p = self.profile.borrow().clone().filter(|p| !p.eq_ignore_ascii_case(&self.default_profile.borrow())).map(|p| format!("p={}&", js_sys::encode_uri_component(&p))).unwrap_or_default();
+        let to = if url.is_empty() || url == "about:blank" { base } else { format!("{base}#{p}/{url}") };
         let state = js_sys::Object::new();
         let _ = js_sys::Reflect::set(&state, &"rb".into(), &(index as f64).into());
         let push = history_index(&self.win).is_some_and(|cur| index > cur);
@@ -515,7 +545,8 @@ impl App {
     /// The page opened a tab: open a native tab that shows it.
     fn open_native_tab(&self, id: &str, url: &str) {
         let loc = self.win.location();
-        let href = format!("{}{}{}#tab={}", loc.origin().unwrap_or_default(), loc.pathname().unwrap_or_default(), loc.search().unwrap_or_default(), js_sys::encode_uri_component(id));
+        let p = self.profile.borrow().clone().map(|p| format!("&p={}", js_sys::encode_uri_component(&p))).unwrap_or_default();
+        let href = format!("{}{}{}#tab={}{p}", loc.origin().unwrap_or_default(), loc.pathname().unwrap_or_default(), loc.search().unwrap_or_default(), js_sys::encode_uri_component(id));
         match self.win.open_with_url_and_target(&href, "_blank") {
             Ok(Some(w)) => {
                 let _ = w.set_opener(&JsValue::NULL);
@@ -828,7 +859,7 @@ impl App {
         }
     }
 
-    fn on_link(&self, s: LinkState) {
+    fn on_link(self: &Rc<Self>, s: LinkState) {
         let _ = self.handle.set_attribute("data-link", match s {
             LinkState::Connecting => "connecting",
             LinkState::Open => "open",
@@ -839,24 +870,61 @@ impl App {
             LinkState::Closed => self.set_status("Lost the host, retrying…"),
             LinkState::Open => {
                 self.set_status("Connected to your host");
-                let (width, height, scale) = self.view();
-                // A fresh connection starts at a key picture.
-                self.video.lost.set(true);
-                self.video.asked.set(true);
-                // Which remote tab this native tab shows. A host that predates native tabs skips it.
-                let url = self.want_url.borrow().clone();
-                self.send(ToHost::Tab { id: self.tab.borrow().clone(), url, visible: self.visible() });
-                self.send(ToHost::Hello { version: rb_proto::VERSION, width, height, scale, video: self.can_video() });
-                // The host starts every viewer on pixels; ask again for the mirror.
-                self.held_ack.set(None);
-                if let Some(m) = self.mirror.borrow().as_ref() {
-                    m.reset();
-                }
-                self.update_surface();
-                if self.mirror_on.get() {
-                    self.send(ToHost::Mirror { on: true });
+                let has_tab = self.tab.borrow().is_some() || self.want_url.borrow().is_some() || self.profile.borrow().is_some();
+                if has_tab {
+                    self.bind_tab();
+                } else {
+                    // A new native tab. A host that knows profiles says so straight after its
+                    // hello ([`ToClient::Browsers`]), and this tab shows the start page; an older
+                    // host shows the tab used last, as before.
+                    self.deciding.set(true);
+                    let me = Rc::downgrade(self);
+                    let f = Closure::once_into_js(move || {
+                        if let Some(a) = me.upgrade() {
+                            if a.deciding.replace(false) {
+                                a.bind_tab();
+                            }
+                        }
+                    });
+                    let _ = self.win.set_timeout_with_callback_and_timeout_and_arguments_0(f.unchecked_ref(), 1500);
                 }
             }
+        }
+    }
+
+    /// Tell the host which remote tab this native tab shows, and how big it is.
+    fn bind_tab(&self) {
+        let (width, height, scale) = self.view();
+        // A fresh connection, or another tab, starts at a key picture.
+        self.video.lost.set(true);
+        self.video.asked.set(true);
+        let (id, url, visible) = (self.tab.borrow().clone(), self.want_url.borrow().clone(), self.visible());
+        match self.profile.borrow().clone() {
+            // A host that predates profiles never named one.
+            Some(p) => self.send(ToHost::Open { profile: Some(p), id, url, visible }),
+            // Which remote tab this native tab shows. A host that predates native tabs skips it.
+            None => self.send(ToHost::Tab { id, url, visible }),
+        }
+        self.send(ToHost::Hello { version: rb_proto::VERSION, width, height, scale, video: self.can_video() });
+        // The host starts every viewer on pixels; ask again for the mirror.
+        self.held_ack.set(None);
+        if let Some(m) = self.mirror.borrow().as_ref() {
+            m.reset();
+        }
+        self.update_surface();
+        if self.mirror_on.get() {
+            self.send(ToHost::Mirror { on: true });
+        }
+    }
+
+    /// Keep this native tab's remote tab and profile across a reload.
+    fn remember(&self) {
+        let Some(ss) = self.win.session_storage().ok().flatten() else { return };
+        for (k, v) in [(TAB_KEY, self.tab.borrow().clone()), (PROFILE_KEY, self.profile.borrow().clone())] {
+            let _ = match v {
+                Some(v) => ss.set_item(k, &v),
+                None => ss.remove_item(k),
+            };
         }
     }
 
@@ -898,14 +966,47 @@ impl App {
             }
             ToClient::Error { message } => {
                 self.set_status(&message);
+                self.start_note(&message);
                 web_sys::console::warn_1(&message.into());
+            }
+            ToClient::Browsers(b) => {
+                *self.default_profile.borrow_mut() = b.default.clone();
+                let made = self.pending_new.borrow().clone().filter(|n| b.profiles.iter().any(|p| p.name.eq_ignore_ascii_case(n)));
+                *self.browsers.borrow_mut() = Some(b);
+                if self.deciding.replace(false) {
+                    self.show_start(true);
+                }
+                self.render_start();
+                if let Some(name) = made {
+                    self.pending_new.borrow_mut().take();
+                    self.open_in(Some(name), None, None);
+                }
+            }
+            ToClient::Bound { profile, default } => {
+                *self.default_profile.borrow_mut() = default;
+                match profile {
+                    Some(p) => {
+                        *self.profile.borrow_mut() = Some(p);
+                        self.show_start(false);
+                    }
+                    None => {
+                        // Its browser was quit or would not start: the start page, to pick again.
+                        self.profile.borrow_mut().take();
+                        self.tab.borrow_mut().take();
+                        self.show_start(true);
+                    }
+                }
+                self.remember();
+                self.render_start();
+            }
+            ToClient::Status { message } => {
+                self.set_status(&message);
+                self.start_note(&message);
             }
             ToClient::Tab { id, url, title, index } => {
                 self.tabbed.set(true);
-                if let Some(ss) = self.win.session_storage().ok().flatten() {
-                    let _ = ss.set_item(TAB_KEY, &id);
-                }
                 *self.tab.borrow_mut() = Some(id);
+                self.remember();
                 *self.want_url.borrow_mut() = Some(url.clone()).filter(|u| !u.is_empty() && u != "about:blank");
                 if self.doc.active_element().map(|e| e != *self.url.unchecked_ref::<web_sys::Element>()).unwrap_or(true) {
                     self.url.set_value(&url);
@@ -923,7 +1024,11 @@ impl App {
                 // A native tab the page opened can close; any other shows another remote tab.
                 let _ = self.win.close();
                 self.set_status("The page closed its tab");
-                self.send(ToHost::Tab { id: None, url: None, visible: self.visible() });
+                let profile = self.profile.borrow().clone();
+                self.send(match profile {
+                    Some(p) => ToHost::Open { profile: Some(p), id: None, url: None, visible: self.visible() },
+                    None => ToHost::Tab { id: None, url: None, visible: self.visible() },
+                });
             }
             ToClient::Idle => self.set_status("Showing in another tab. Click here to show it here."),
         }

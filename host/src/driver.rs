@@ -46,7 +46,12 @@ pub struct Options {
     pub output: Option<std::sync::Arc<crate::display::Compositor>>,
     /// Stream that display as video when the viewer can decode it.
     pub video: bool,
+    /// Where to keep the list of this browser's tabs, for the client's start page.
+    pub listing: Option<Listing>,
 }
+
+/// This browser's tabs as the driver last saw them (`profile` left empty).
+pub type Listing = std::sync::Arc<std::sync::Mutex<Vec<rb_proto::TabSummary>>>;
 
 struct Viewer {
     tx: mpsc::Sender<ToClient>,
@@ -138,16 +143,25 @@ pub async fn run(cdp: Cdp, mut events: mpsc::UnboundedReceiver<Event>, mut cmds:
         video_tx,
     };
     d.start().await?;
+    d.publish();
     let mut sweep = tokio::time::interval(Duration::from_secs(60));
     loop {
         tokio::select! {
             ev = events.recv() => match ev {
-                Some(ev) => if let Err(e) = d.on_event(ev).await { warn!("{e:#}") },
+                Some(ev) => {
+                    let list = ev.method.starts_with("Target.") || ev.method == "Page.frameNavigated";
+                    if let Err(e) = d.on_event(ev).await { warn!("{e:#}") }
+                    if list { d.publish() }
+                }
                 None => anyhow::bail!("the browser closed its DevTools connection"),
             },
             Some(out) = video_rx.recv() => d.on_video(out).await,
             cmd = cmds.recv() => match cmd {
-                Some(cmd) => if let Err(e) = d.on_cmd(cmd).await { warn!("{e:#}") },
+                Some(cmd) => {
+                    let list = !matches!(&cmd, Cmd::Msg { msg: ToHost::Mouse(_) | ToHost::Key(_) | ToHost::FrameAck { .. }, .. });
+                    if let Err(e) = d.on_cmd(cmd).await { warn!("{e:#}") }
+                    if list { d.publish() }
+                }
                 None => return Ok(()),
             },
             _ = sweep.tick() => d.close_orphans(),
@@ -156,6 +170,20 @@ pub async fn run(cdp: Cdp, mut events: mpsc::UnboundedReceiver<Event>, mut cmds:
 }
 
 impl Driver {
+    /// Write the tabs down for the client's start page.
+    fn publish(&self) {
+        let Some(l) = &self.opts.listing else { return };
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|t| {
+                let i = self.info.get(t).cloned().unwrap_or_default();
+                rb_proto::TabSummary { profile: String::new(), id: t.clone(), url: i.url, title: i.title, shown: self.bound(t) }
+            })
+            .collect();
+        *l.lock().unwrap() = tabs;
+    }
+
     async fn start(&mut self) -> Result<()> {
         self.cdp.call("Target.setDiscoverTargets", json!({ "discover": true }), None).await?;
         let targets = self.cdp.call("Target.getTargets", json!({}), None).await?;
@@ -642,6 +670,11 @@ impl Driver {
                 if !self.viewers.contains_key(&id) {
                     return Ok(());
                 }
+                // The hub ([`crate::hub`]) picks the profile; here it is a tab like any other.
+                let msg = match msg {
+                    ToHost::Open { id, url, visible, .. } => ToHost::Tab { id, url, visible },
+                    m => m,
+                };
                 self.on_msg(id, msg).await?;
             }
         }
@@ -792,6 +825,8 @@ impl Driver {
                     self.cdp.fire("Page.navigateToHistoryEntry", json!({ "entryId": e["id"] }), own.as_deref());
                 }
             }
+            // The hub answers these.
+            ToHost::Open { .. } | ToHost::Browsers | ToHost::NewProfile { .. } | ToHost::SetDefault { .. } | ToHost::Quit { .. } => {}
             ToHost::History { index } => {
                 let h = self.cdp.call("Page.getNavigationHistory", json!({}), own.as_deref()).await?;
                 if h["currentIndex"].as_u64() != Some(index as u64) {

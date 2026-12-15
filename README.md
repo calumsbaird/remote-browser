@@ -99,6 +99,8 @@ Releases: pushing a `v*` tag makes CI build `rb-host` for x86_64 and aarch64 in 
 
 The page is full screen. The round button, which you can drag anywhere, opens a panel with the address bar, connection status, settings and docs.
 
+Your browser's own tabs are the remote browser's tabs. Each native tab shows one remote tab, and its address shows the page: `https://browser.csbaird.com/#/https://example.com` opens example.com in a new remote tab, so bookmarks, history, the back and forward buttons and the tab title all work as usual. A reload or a dropped connection comes back to the same remote tab, and a duplicated native tab duplicates the remote page. When a page opens a new tab, a native tab opens for it (or, if the browser blocks that, a link to open it). The native tab on screen gets the pictures, and the remote window switches to its tab when you switch native tabs. The others carry on like background tabs in any browser and cost nothing to stream. All the native tabs of one browser share its one connection to the host. Opening the page with no address gives you the remote tab you used last. A remote tab that no native tab has shown for 30 minutes is closed, except the last one.
+
 `site/` deploys the same client as a static site on Cloudflare, which is what the pairing link opens. A page built locally can use another connection manager with `?worker=https://…`.
 
 ## Intent

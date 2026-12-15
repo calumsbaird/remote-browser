@@ -2,6 +2,7 @@
 mod group;
 mod key;
 mod mirror;
+mod tabs;
 mod transport;
 
 use std::cell::{Cell, RefCell};
@@ -54,6 +55,13 @@ struct App {
     /// While the mirror is shown, the last frame is not acked, so the host stops sending frames.
     held_ack: Cell<Option<u32>>,
     video: Video,
+    /// The remote tab this native tab shows (also in sessionStorage, so a reload keeps it).
+    tab: RefCell<Option<String>>,
+    /// The address to open when this native tab has no remote tab yet: `#/https://…`, or the
+    /// last one the host said, so a host that restarted opens it again.
+    want_url: RefCell<Option<String>>,
+    /// The host knows about native tabs (it sent [`ToClient::Tab`]).
+    tabbed: Cell<bool>,
 }
 
 /// What the mirror needs from the app. Weak, so the two don't keep each other alive.
@@ -191,12 +199,46 @@ pub fn start() -> Result<(), JsValue> {
         showing_mirror: Cell::new(false),
         held_ack: Cell::new(None),
         video: Video::default(),
+        tab: RefCell::new(None),
+        want_url: RefCell::new(None),
+        tabbed: Cell::new(false),
     });
     let frame: HtmlIFrameElement = el(&doc, "mirror")?;
     *app.mirror.borrow_mut() = Some(MirrorView::new(win.clone(), frame, Rc::new(MirrorSink(Rc::downgrade(&app)))));
 
     let loc = win.location();
-    let token = loc.hash()?.trim_start_matches('#').split('&').find_map(|kv| kv.strip_prefix("t=").map(str::to_string)).unwrap_or_default();
+    let hash = Hash::parse(&loc.hash()?);
+    // The local address's token: kept, so native tabs opened from this one (and a reload, once
+    // the address shows the page instead) connect too. It never leaves this origin.
+    let token = match &hash.token {
+        Some(t) => {
+            if let Some(st) = app.storage() {
+                let _ = st.set_item(TOKEN_KEY, t);
+            }
+            t.clone()
+        }
+        None if hash.pair.is_none() => app.storage().and_then(|st| st.get_item(TOKEN_KEY).ok().flatten()).filter(|_| served_by_host(&loc)).unwrap_or_default(),
+        None => String::new(),
+    };
+    let session = win.session_storage().ok().flatten();
+    if let Some(t) = &hash.tab {
+        // A native tab opened for a tab the page opened (#tab=ID).
+        if let Some(ss) = &session {
+            let _ = ss.set_item(TAB_KEY, t);
+        }
+    }
+    *app.tab.borrow_mut() = hash.tab.clone().or_else(|| session.as_ref().and_then(|ss| ss.get_item(TAB_KEY).ok().flatten()));
+    *app.want_url.borrow_mut() = hash.url.clone();
+    // The address shows the page from here on; the token and tab go.
+    if hash.token.is_some() || hash.tab.is_some() {
+        if let Ok(h) = win.history() {
+            let to = match &hash.url {
+                Some(u) => format!("{}{}#/{u}", loc.pathname()?, loc.search()?),
+                None => format!("{}{}", loc.pathname()?, loc.search()?),
+            };
+            let _ = h.replace_state_with_url(&JsValue::NULL, "", Some(&to));
+        }
+    }
     let scheme = if loc.protocol()? == "https:" { "wss" } else { "ws" };
     let ws_url = format!("{scheme}://{}/ws?t={}", loc.host()?, js_sys::encode_uri_component(&token));
 
@@ -220,7 +262,13 @@ pub fn start() -> Result<(), JsValue> {
         }
         app.clone().start_hp2p(Start::Code(code));
     } else if let Some(rec) = app.storage().and_then(|s| s.get_item(PAIR_KEY).ok().flatten()) {
-        app.clone().start_hp2p(Start::Saved(rec));
+        if tabs::available() {
+            // Native tabs share the one session HP2P allows this device: lead it, or follow
+            // the tab that does.
+            app.clone().share(false);
+        } else {
+            app.clone().start_hp2p(Start::Saved(rec));
+        }
     } else {
         // Not paired yet: show how to pair.
         app.set_status("Not paired with a host");
@@ -229,17 +277,42 @@ pub fn start() -> Result<(), JsValue> {
         app.set_panel(true);
     }
     // An invite link opened in a tab that already shows this page changes only the hash, and
-    // the page does not load again: pair from here too.
+    // the page does not load again: pair from here too. An address typed after #/ opens there.
     let a = app.clone();
     listen::<web_sys::Event>(&win, "hashchange", true, move |_| {
         let loc = a.win.location();
-        if let Some(code) = pair_code_in(&loc) {
+        if history_index(&a.win).is_some() {
+            return; // our own entry, reached with back or forward: popstate has it
+        }
+        let hash = Hash::parse(&loc.hash().unwrap_or_default());
+        if let Some(code) = hash.pair {
             if let (Ok(h), Ok(path), Ok(search)) = (a.win.history(), loc.pathname(), loc.search()) {
                 let _ = h.replace_state_with_url(&JsValue::NULL, "", Some(&format!("{path}{search}")));
             }
             a.set_panel(true);
             a.clone().start_hp2p(Start::Code(code));
+        } else if let Some(url) = hash.url {
+            a.url.set_value(&url);
+            a.send(ToHost::Navigate { url });
         }
+    });
+    // The native back and forward buttons move through the remote tab's history.
+    let a = app.clone();
+    listen::<web_sys::PopStateEvent>(&win, "popstate", true, move |_| {
+        if let Some(index) = history_index(&a.win) {
+            a.send(ToHost::History { index });
+        }
+    });
+    if let Some(t) = doc.get_element_by_id("newtab") {
+        let t2 = t.clone();
+        listen::<MouseEvent>(t.as_ref(), "click", false, move |_| {
+            let _ = t2.class_list().add_1("hide");
+        });
+    }
+    // The native tab on screen gets the pictures; one in the background costs nothing.
+    let a = app.clone();
+    listen::<web_sys::Event>(&doc, "visibilitychange", true, move |_| {
+        a.send(ToHost::Visible { on: a.visible() });
     });
     let a = app.clone();
     listen::<web_sys::Event>(&win, "resize", true, move |_| a.clone().schedule_resize());
@@ -250,6 +323,60 @@ pub fn start() -> Result<(), JsValue> {
 
 /// Where the pairing is kept in localStorage. It holds this device's key for the pair.
 const PAIR_KEY: &str = "rb.pair";
+/// The local address's token, in localStorage.
+const TOKEN_KEY: &str = "rb.token";
+/// The remote tab a native tab shows, in sessionStorage.
+const TAB_KEY: &str = "rb.tab";
+
+/// What the address's hash says. `#/https://example.com` is the page to show; otherwise
+/// `#key=value&…` with `t` (the local token), `pair` (an invite code) and `tab` (a remote tab).
+#[derive(Default, Debug, PartialEq)]
+struct Hash {
+    url: Option<String>,
+    token: Option<String>,
+    pair: Option<String>,
+    tab: Option<String>,
+}
+
+impl Hash {
+    fn parse(hash: &str) -> Hash {
+        let h = hash.strip_prefix('#').unwrap_or(hash);
+        let mut out = Hash::default();
+        // Parameters first, then the page: `#tab=ID&/https://…` also works.
+        let (params, url) = match h.find('/') {
+            Some(i) if h[..i].is_empty() || h[..i].ends_with('&') => (&h[..i], Some(&h[i + 1..])),
+            _ => (h, None),
+        };
+        out.url = url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+        for kv in params.split('&') {
+            let Some((k, v)) = kv.split_once('=') else { continue };
+            let v = js_sys::decode_uri_component(v).ok().and_then(|v| v.as_string()).unwrap_or_else(|| v.to_string());
+            let v = v.trim().to_string();
+            if v.is_empty() {
+                continue;
+            }
+            match k {
+                "t" => out.token = Some(v),
+                "pair" => out.pair = Some(v),
+                "tab" => out.tab = Some(v),
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+/// The page came from the host's own port, not the public site.
+fn served_by_host(loc: &web_sys::Location) -> bool {
+    let host = loc.hostname().unwrap_or_default();
+    host == "127.0.0.1" || host == "localhost" || host == "[::1]" || loc.protocol().map(|p| p == "http:").unwrap_or(false)
+}
+
+/// Our place in the remote tab's history, kept on the native history entry.
+fn history_index(win: &Window) -> Option<u32> {
+    let st = win.history().ok()?.state().ok()?;
+    js_sys::Reflect::get(&st, &"rb".into()).ok()?.as_f64().map(|f| f as u32)
+}
 /// Default HP2P connection manager, unless the page is opened with `?worker=URL`.
 const DEFAULT_WORKER: &str = "https://hp2p.csbaird.com";
 
@@ -264,10 +391,7 @@ fn worker_url(win: &Window) -> String {
 
 /// The code in an invite link: `#pair=42-maple-otter`.
 fn pair_code_in(loc: &web_sys::Location) -> Option<String> {
-    let hash = loc.hash().ok()?;
-    let v = hash.trim_start_matches('#').split('&').find_map(|kv| kv.strip_prefix("pair=").map(str::to_string))?;
-    let v = js_sys::decode_uri_component(&v).ok()?.as_string()?;
-    (!v.trim().is_empty()).then(|| v.trim().to_string())
+    Hash::parse(&loc.hash().ok()?).pair
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -320,6 +444,13 @@ impl App {
     }
 
     fn start_hp2p(self: Rc<Self>, how: Start) {
+        if !matches!(how, Start::Saved(_)) && tabs::available() {
+            // Pairing or connecting in a new way here: this tab holds the session from now on.
+            match tabs::get() {
+                Some(sh) => sh.claim(),
+                None => self.clone().share(true),
+            }
+        }
         if let Some(old) = self.hp2p.borrow_mut().take() {
             old.stop();
         }
@@ -328,6 +459,76 @@ impl App {
         let link = Hp2pTransport::start(self.worker.clone(), how, move |m| a.clone().on_message(m), move |s| b.on_link(s), move |i| c.on_info(i));
         *self.link.borrow_mut() = Some(link.clone());
         *self.hp2p.borrow_mut() = Some(link);
+    }
+
+    /// Share the session with this browser's other native tabs ([`tabs`]). `claim`: this tab
+    /// is connecting already and leads.
+    fn share(self: Rc<Self>, claim: bool) {
+        let (a, b, c, d) = (self.clone(), self.clone(), self.clone(), self.clone());
+        let hooks = tabs::Hooks {
+            lead: Box::new(move || {
+                if let Some(rec) = a.storage().and_then(|s| s.get_item(PAIR_KEY).ok().flatten()) {
+                    a.add_log("this tab holds the connection".into());
+                    a.clone().start_hp2p(Start::Saved(rec));
+                }
+            }),
+            resign: Box::new(move || {
+                b.add_log("another tab holds the connection now".into());
+                if let Some(l) = b.hp2p.borrow_mut().take() {
+                    l.stop();
+                }
+                if let Some(sh) = tabs::get() {
+                    *b.link.borrow_mut() = Some(Rc::new(tabs::Follower(sh)));
+                }
+                b.on_link(LinkState::Closed);
+            }),
+            on_msg: Rc::new(move |m| c.clone().on_message(m)),
+            on_state: Rc::new(move |s| d.on_link(s)),
+        };
+        match tabs::start(hooks, claim) {
+            Ok(sh) => {
+                if !claim {
+                    self.show_pairing(PairView::Paired);
+                    *self.link.borrow_mut() = Some(Rc::new(tabs::Follower(sh)));
+                }
+            }
+            Err(e) => web_sys::console::warn_2(&"native tabs can't share the connection".into(), &e),
+        }
+    }
+
+    fn visible(&self) -> bool {
+        self.doc.visibility_state() == web_sys::VisibilityState::Visible
+    }
+
+    /// Put the remote tab's address in the native address bar, as a new history entry when the
+    /// tab went forward, so the native back button works.
+    fn set_address(&self, url: &str, index: u32) {
+        let (Ok(h), loc) = (self.win.history(), self.win.location()) else { return };
+        let base = format!("{}{}", loc.pathname().unwrap_or_default(), loc.search().unwrap_or_default());
+        let to = if url.is_empty() || url == "about:blank" { base } else { format!("{base}#/{url}") };
+        let state = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&state, &"rb".into(), &(index as f64).into());
+        let push = history_index(&self.win).is_some_and(|cur| index > cur);
+        let _ = if push { h.push_state_with_url(&state, "", Some(&to)) } else { h.replace_state_with_url(&state, "", Some(&to)) };
+    }
+
+    /// The page opened a tab: open a native tab that shows it.
+    fn open_native_tab(&self, id: &str, url: &str) {
+        let loc = self.win.location();
+        let href = format!("{}{}{}#tab={}", loc.origin().unwrap_or_default(), loc.pathname().unwrap_or_default(), loc.search().unwrap_or_default(), js_sys::encode_uri_component(id));
+        match self.win.open_with_url_and_target(&href, "_blank") {
+            Ok(Some(w)) => {
+                let _ = w.set_opener(&JsValue::NULL);
+            }
+            _ => {
+                // The browser blocked it (it came a moment after the click): offer a link.
+                if let Some(a) = self.doc.get_element_by_id("newtab") {
+                    let _ = a.set_attribute("href", &href);
+                    a.set_text_content(Some(&format!("The page opened a new tab{}. Open it", if url.is_empty() { String::new() } else { format!(" ({url})") })));
+                    let _ = a.class_list().remove_1("hide");
+                }
+            }
+        }
     }
 
     fn on_info(&self, i: Info) {
@@ -478,6 +679,9 @@ impl App {
         listen::<web_sys::Event>(&self.win, "pagehide", true, move |_| {
             if let Some(l) = a.hp2p.borrow().as_ref() {
                 l.close_now();
+            }
+            if let Some(sh) = tabs::get() {
+                sh.leave();
             }
         });
         Ok(())
@@ -639,6 +843,9 @@ impl App {
                 // A fresh connection starts at a key picture.
                 self.video.lost.set(true);
                 self.video.asked.set(true);
+                // Which remote tab this native tab shows. A host that predates native tabs skips it.
+                let url = self.want_url.borrow().clone();
+                self.send(ToHost::Tab { id: self.tab.borrow().clone(), url, visible: self.visible() });
                 self.send(ToHost::Hello { version: rb_proto::VERSION, width, height, scale, video: self.can_video() });
                 // The host starts every viewer on pixels; ask again for the mirror.
                 self.held_ack.set(None);
@@ -676,6 +883,7 @@ impl App {
                 self.frame_size.set(Some((width as f64, height as f64)));
                 self.video_picture(key, codec, &data);
             }
+            ToClient::Page { .. } if self.tabbed.get() => {}
             ToClient::Page { url, title, .. } => {
                 if self.doc.active_element().map(|e| e != *self.url.unchecked_ref::<web_sys::Element>()).unwrap_or(true) {
                     self.url.set_value(&url);
@@ -692,6 +900,32 @@ impl App {
                 self.set_status(&message);
                 web_sys::console::warn_1(&message.into());
             }
+            ToClient::Tab { id, url, title, index } => {
+                self.tabbed.set(true);
+                if let Some(ss) = self.win.session_storage().ok().flatten() {
+                    let _ = ss.set_item(TAB_KEY, &id);
+                }
+                *self.tab.borrow_mut() = Some(id);
+                *self.want_url.borrow_mut() = Some(url.clone()).filter(|u| !u.is_empty() && u != "about:blank");
+                if self.doc.active_element().map(|e| e != *self.url.unchecked_ref::<web_sys::Element>()).unwrap_or(true) {
+                    self.url.set_value(&url);
+                }
+                self.doc.set_title(if title.is_empty() { if url.is_empty() || url == "about:blank" { "remote-browser" } else { &url } } else { &title });
+                self.set_address(&url, index);
+            }
+            ToClient::Opened { id, url } => self.open_native_tab(&id, &url),
+            ToClient::Closed => {
+                self.tab.borrow_mut().take();
+                self.want_url.borrow_mut().take();
+                if let Some(ss) = self.win.session_storage().ok().flatten() {
+                    let _ = ss.remove_item(TAB_KEY);
+                }
+                // A native tab the page opened can close; any other shows another remote tab.
+                let _ = self.win.close();
+                self.set_status("The page closed its tab");
+                self.send(ToHost::Tab { id: None, url: None, visible: self.visible() });
+            }
+            ToClient::Idle => self.set_status("Showing in another tab. Click here to show it here."),
         }
     }
 

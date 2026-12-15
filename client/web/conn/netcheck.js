@@ -1,4 +1,4 @@
-/* From calumsbaird/hp2p@4d413eb2bc04bb12acc674c9d30ff459eaef2b4f worker/public/netcheck.js (scripts/sync-conn-view.sh). */
+/* From calumsbaird/hp2p@a4a6e3cf133d46cd1a1ef96dba59ad237b932650 worker/public/netcheck.js (scripts/sync-conn-view.sh). */
 // Network checks a page can run with the browser's own WebRTC: what kind of NAT this
 // network has, and which TURN transports get out. No imports, no build step: the HP2P page
 // and any app that embeds HP2P (a remote browser, say) load it as it is.

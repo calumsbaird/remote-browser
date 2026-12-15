@@ -31,6 +31,13 @@ fn js_err(e: JsValue) -> anyhow::Error {
 /// Ask the key for its secret (PIN, then a touch) and make the key identity from it.
 pub async fn touch(worker: &str) -> Result<hp2p::KeyIdentity> {
     let rp = hp2p::key::rp_id(&hp2p::Options::new(worker.to_string())).await?;
+    let bytes = touch_prf(worker).await?;
+    hp2p::KeyIdentity::from_prf(worker, &rp, &bytes)
+}
+
+/// Ask the key for its secret (PIN, then a touch): the PRF output itself.
+pub async fn touch_prf(worker: &str) -> Result<Vec<u8>> {
+    let rp = hp2p::key::rp_id(&hp2p::Options::new(worker.to_string())).await?;
     let win = web_sys::window().ok_or_else(|| anyhow!("no window"))?;
     let creds = get(&win.navigator().into(), "credentials");
     if creds.is_undefined() {
@@ -62,8 +69,7 @@ pub async fn touch(worker: &str) -> Result<hp2p::KeyIdentity> {
     if out.is_undefined() || out.is_null() {
         return Err(anyhow!("this browser didn't get a secret from the key (no PRF support); try Chrome, Edge or Firefox"));
     }
-    let bytes = Uint8Array::new(&out).to_vec();
-    hp2p::KeyIdentity::from_prf(worker, &rp, &bytes)
+    Ok(Uint8Array::new(&out).to_vec())
 }
 
 fn getrandom(buf: &mut [u8]) {

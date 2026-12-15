@@ -57,6 +57,10 @@ pub async fn run(cfg: Config, cmds: mpsc::Sender<Cmd>) -> Result<()> {
     }
     // Enrolled with a security key (`rb-host key enroll`): answer the key's holders.
     tokio::spawn(key_watch(cfg.clone(), cmds.clone()));
+    // In a device group (or joining one at the next pairing): its lobby and its news.
+    if let Err(e) = crate::group::start(cfg.clone(), cmds.clone()) {
+        warn!("device groups: {e:#}");
+    }
     if !cfg.pair {
         state::update(|s| s.pairing_off = true);
         std::future::pending::<()>().await;
@@ -175,7 +179,7 @@ async fn key_lobby(cfg: Arc<Config>, mut id: KeyIdentity, cmds: mpsc::Sender<Cmd
             let rec = s.pair_record();
             if knock.temp {
                 info!("a device connected with the security key, for this visit");
-                visit_loop(cfg, rec, s, cmds).await;
+                visit_loop(cfg, rec, s, cmds, None).await;
             } else {
                 let path = cfg.dir.join(format!("{}.json", &rec.peer[..16.min(rec.peer.len())]));
                 match save(&path, &rec) {
@@ -189,14 +193,25 @@ async fn key_lobby(cfg: Arc<Config>, mut id: KeyIdentity, cmds: mpsc::Sender<Cmd
     }
 }
 
+/// A device that came through the device group: served as a visit, ended if the group
+/// revokes `member` (its group key).
+pub async fn group_visit(cfg: Arc<Config>, s: Session, member: String, cmds: mpsc::Sender<Cmd>) {
+    let rec = s.pair_record();
+    visit_loop(cfg, rec, s, cmds, Some(member)).await;
+}
+
 /// Serve a visit like a pairing, kept in a file only while it lasts (so `rb-host unpair`
-/// can end it), and dropped once the device has been gone [`VISIT_GONE`].
-async fn visit_loop(cfg: Arc<Config>, rec: PairRecord, first: Session, cmds: mpsc::Sender<Cmd>) {
+/// can end it), and dropped once the device has been gone [`VISIT_GONE`]. `member`: it
+/// came through the device group with this group key.
+async fn visit_loop(cfg: Arc<Config>, rec: PairRecord, first: Session, cmds: mpsc::Sender<Cmd>, member: Option<String>) {
     let dir = cfg.dir.join("visits");
     let _ = make_private_dir(&dir);
     let path = dir.join(format!("{}.json", &rec.peer[..16.min(rec.peer.len())]));
     if let Err(e) = save(&path, &rec) {
         warn!("couldn't note the visit: {e:#}");
+    }
+    if let Some(m) = &member {
+        crate::group::pin(&path, m);
     }
     let short = short_id(&rec.peer);
     let mut next = Some(first);
@@ -218,10 +233,11 @@ async fn visit_loop(cfg: Arc<Config>, rec: PairRecord, first: Session, cmds: mps
                 }
             }
         };
-        next = serve(s, &short, &path, &cmds).await;
+        next = serve(s, &short, &path, &cmds, member.is_some()).await;
         deadline = tokio::time::Instant::now() + VISIT_GONE;
     }
     let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("member"));
     state::update(|s| {
         s.devices.remove(&short);
     });
@@ -312,7 +328,7 @@ async fn peer_loop(cfg: Arc<Config>, path: PathBuf, rec: PairRecord, mut first: 
             Ok(s) => {
                 backoff = Duration::from_secs(1);
                 failures = 0;
-                first = serve(s, &short, &path, &cmds).await;
+                first = serve(s, &short, &path, &cmds, false).await;
             }
             Err(e) => {
                 failures += 1;
@@ -346,8 +362,10 @@ fn show_route(s: &Session, device: &str) {
 
 /// Serve one session until it ends. A new connection from the same device (a page reload,
 /// a network change) replaces it straight away rather than waiting for the old one to time out.
-async fn serve(s: Session, device: &str, path: &Path, cmds: &mpsc::Sender<Cmd>) -> Option<Session> {
+async fn serve(s: Session, device: &str, path: &Path, cmds: &mpsc::Sender<Cmd>, group_peer: bool) -> Option<Session> {
     let s = Arc::new(s);
+    // Device groups: the device says hello about its group on this session's own streams.
+    let hellos = tokio::spawn(crate::group::hellos(s.clone(), path.to_path_buf(), group_peer));
     let ev = s.clone();
     let dev = device.to_string();
     let events = tokio::spawn(async move {
@@ -356,21 +374,32 @@ async fn serve(s: Session, device: &str, path: &Path, cmds: &mpsc::Sender<Cmd>) 
             show_route(&ev, &dev);
         }
     });
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let id = std::sync::atomic::AtomicU64::new(NEXT_ID.fetch_add(1, Ordering::Relaxed));
     let viewer = async {
-        let Some((send, recv)) = s.accept().await else {
-            debug!(device = %device, "the session stopped taking streams");
-            return std::future::pending().await;
-        };
-        let (tx, rx) = mpsc::channel::<ToClient>(16);
-        if cmds.send(Cmd::Connect { id, tx }).await.is_err() {
-            return;
+        loop {
+            let Some((send, recv)) = s.accept().await else {
+                debug!(device = %device, "the session stopped taking streams");
+                return std::future::pending().await;
+            };
+            let vid = id.load(Ordering::Relaxed);
+            let (tx, rx) = mpsc::channel::<ToClient>(16);
+            if cmds.send(Cmd::Connect { id: vid, tx }).await.is_err() {
+                return;
+            }
+            let viewed = std::sync::atomic::AtomicBool::new(false);
+            tokio::select! {
+                r = write_loop(send, rx) => if let Err(e) = r { debug!("viewer stream: {e:#}") },
+                r = read_loop(recv, vid, cmds, &viewed) => if let Err(e) = r { debug!("viewer stream: {e:#}") },
+            }
+            let _ = cmds.send(Cmd::Disconnect { id: vid }).await;
+            if viewed.load(Ordering::Relaxed) {
+                return;
+            }
+            // Not a viewer: an hp2p app (in the device group) says hello on a stream of its
+            // own and keeps the session for group news. Keep serving the session.
+            debug!(device = %device, "a stream that wasn't a viewer's ended; the session stays");
+            id.store(NEXT_ID.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
         }
-        tokio::select! {
-            r = write_loop(send, rx) => if let Err(e) = r { debug!("viewer stream: {e:#}") },
-            r = read_loop(recv, id, cmds) => if let Err(e) = r { debug!("viewer stream: {e:#}") },
-        }
-        let _ = cmds.send(Cmd::Disconnect { id }).await;
     };
     let (route, rtt) = s.current_route();
     info!(device = %device, route = %route, rtt_ms = rtt.map(|d| d.as_millis() as u64).unwrap_or(0), "device connected");
@@ -384,8 +413,9 @@ async fn serve(s: Session, device: &str, path: &Path, cmds: &mpsc::Sender<Cmd>) 
         _ = removed(path) => info!(device = %device, "pairing removed; disconnecting the device"),
     }
     debug!(device = %device, reason = ?s.conn.close_reason(), "session ending");
-    let _ = cmds.send(Cmd::Disconnect { id }).await;
+    let _ = cmds.send(Cmd::Disconnect { id: id.load(Ordering::Relaxed) }).await;
     events.abort();
+    hellos.abort();
     // HP2P keeps listening while a session runs: the same device connecting again (a page
     // reload, a network change) ends this session and hands over the new connection.
     if path.exists() {
@@ -415,7 +445,7 @@ async fn write_loop(mut send: SendStream, mut rx: mpsc::Receiver<ToClient>) -> R
     Ok(())
 }
 
-async fn read_loop(mut recv: RecvStream, id: u64, cmds: &mpsc::Sender<Cmd>) -> Result<()> {
+async fn read_loop(mut recv: RecvStream, id: u64, cmds: &mpsc::Sender<Cmd>, viewed: &std::sync::atomic::AtomicBool) -> Result<()> {
     let mut len = [0u8; 4];
     loop {
         recv.read_exact(&mut len).await?;
@@ -424,7 +454,10 @@ async fn read_loop(mut recv: RecvStream, id: u64, cmds: &mpsc::Sender<Cmd>) -> R
         let mut buf = vec![0u8; n];
         recv.read_exact(&mut buf).await?;
         match rb_proto::decode::<ToHost>(&buf) {
-            Ok(msg) => cmds.send(Cmd::Msg { id, msg }).await.context("driver stopped")?,
+            Ok(msg) => {
+                viewed.store(true, Ordering::Relaxed);
+                cmds.send(Cmd::Msg { id, msg }).await.context("driver stopped")?
+            }
             Err(e) => warn!("bad message from viewer: {e}"),
         }
     }

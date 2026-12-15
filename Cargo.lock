@@ -1520,7 +1520,7 @@ dependencies = [
 [[package]]
 name = "hp2p"
 version = "0.1.0"
-source = "git+https://github.com/calumsbaird/hp2p?rev=4d413eb2bc04bb12acc674c9d30ff459eaef2b4f#4d413eb2bc04bb12acc674c9d30ff459eaef2b4f"
+source = "git+https://github.com/calumsbaird/hp2p?rev=a4a6e3cf133d46cd1a1ef96dba59ad237b932650#a4a6e3cf133d46cd1a1ef96dba59ad237b932650"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1537,6 +1537,7 @@ dependencies = [
  "iroh",
  "iroh-base",
  "js-sys",
+ "ml-dsa",
  "n0-watcher",
  "noq-proto",
  "noq-udp",
@@ -1891,7 +1892,7 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 [[package]]
 name = "iroh"
 version = "1.7.0"
-source = "git+https://github.com/calumsbaird/hp2p?rev=4d413eb2bc04bb12acc674c9d30ff459eaef2b4f#4d413eb2bc04bb12acc674c9d30ff459eaef2b4f"
+source = "git+https://github.com/calumsbaird/hp2p?rev=a4a6e3cf133d46cd1a1ef96dba59ad237b932650#a4a6e3cf133d46cd1a1ef96dba59ad237b932650"
 dependencies = [
  "backon",
  "blake3",
@@ -2374,6 +2375,21 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ml-dsa"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38e28827319205698f363692c269e81a627ed8a4817b0e2e94e26a062c39614f"
+dependencies = [
+ "crypto-common 0.2.2",
+ "ctutils",
+ "hybrid-array",
+ "module-lattice",
+ "pkcs8",
+ "shake",
+ "signature",
 ]
 
 [[package]]
@@ -3435,12 +3451,13 @@ dependencies = [
 
 [[package]]
 name = "rb-client"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",
  "futures",
  "hp2p",
+ "iroh",
  "js-sys",
  "rb-proto",
  "serde_json",
@@ -3452,7 +3469,7 @@ dependencies = [
 
 [[package]]
 name = "rb-host"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3480,7 +3497,7 @@ dependencies = [
 
 [[package]]
 name = "rb-proto"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "postcard",
  "serde",
@@ -4316,6 +4333,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
 dependencies = [
+ "digest 0.11.3",
  "rand_core 0.10.1",
 ]
 

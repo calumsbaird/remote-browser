@@ -118,6 +118,8 @@ pub enum Start {
     /// Pair with a host enrolled with a security key. `keep`: save the pairing (else the
     /// host forgets it a while after this visit).
     Key { key: hp2p::KeyIdentity, dev: String, keep: bool },
+    /// Connect to a host in this browser's device group (its id in the group).
+    Group(String),
 }
 
 /// What the HP2P link reports besides messages.
@@ -130,6 +132,8 @@ pub enum Info {
     Route(Route),
     /// A line for the connection log.
     Log(String),
+    /// This browser's device group changed.
+    Group,
 }
 
 /// The path a session is on.
@@ -289,10 +293,18 @@ impl Hp2pTransport {
     }
 
     async fn run(self: Rc<Self>, how: Start) {
+        let how_group = if let Start::Group(d) = &how { Some(d.clone()) } else { None };
         let (mut code, mut record, mut key) = match how {
             Start::Code(c) => (Some(c), None, None),
             Start::Saved(r) => (None, serde_json::from_str::<hp2p::PairRecord>(&r).ok(), None),
             Start::Key { key, dev, keep } => (None, None, Some((key, dev, keep))),
+            Start::Group(_) => (None, None, None),
+        };
+        // Through the group: the host must stay a member, and the first connection knocks
+        // on its lobby (later ones reconnect with the record, as for a visit).
+        let (mut group_dev, group_peer) = match &how_group {
+            Some(d) => (Some(d.clone()), true),
+            None => (None, false),
         };
         let mut backoff = Duration::from_millis(500);
         let mut failures = 0u32;
@@ -302,7 +314,21 @@ impl Hp2pTransport {
             }
             (self.on_state)(LinkState::Connecting);
             let opts = hp2p::Options::new(self.worker.clone());
-            let res = if let Some((k, dev, keep)) = key.take() {
+            let res = if let Some(dev) = group_dev.take() {
+                self.log("connecting through the device group");
+                match crate::group::connect(&self.worker, &dev).await {
+                    Ok(s) => {
+                        record = Some(s.pair_record());
+                        Ok(s)
+                    }
+                    Err(e) => {
+                        self.report("group.connect", "pairing", &e);
+                        (self.on_state)(LinkState::Closed);
+                        (self.on_info)(Info::PairFailed(format!("{e:#}")));
+                        return;
+                    }
+                }
+            } else if let Some((k, dev, keep)) = key.take() {
                 self.log("connecting with the security key");
                 match hp2p::key::connect(opts, &k, &dev, !keep).await {
                     Ok(s) => {
@@ -347,7 +373,7 @@ impl Hp2pTransport {
                 Ok(s) => {
                     backoff = Duration::from_millis(500);
                     failures = 0;
-                    if let Err(e) = self.clone().session(s).await {
+                    if let Err(e) = self.clone().session(s, group_peer).await {
                         self.log(format!("session ended: {e:#}"));
                     }
                     (self.on_state)(LinkState::Closed);
@@ -366,8 +392,26 @@ impl Hp2pTransport {
         }
     }
 
-    async fn session(self: Rc<Self>, s: hp2p::Session) -> anyhow::Result<()> {
+    async fn session(self: Rc<Self>, s: hp2p::Session, group_peer: bool) -> anyhow::Result<()> {
         let s = Rc::new(s);
+        // Device groups: say hello about this browser's group (a visit through a security
+        // key keeps nothing, so it says nothing).
+        if s.pair_record().key_device.as_deref() != Some(hp2p::key::VISITOR) {
+            let (me, hs) = (self.clone(), s.clone());
+            wasm_bindgen_futures::spawn_local(async move {
+                match crate::group::hello(&hs, &me.worker, group_peer).await {
+                    Ok(Some(line)) => {
+                        me.log(line);
+                        (me.on_info)(Info::Group);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        me.log(format!("device group: {e:#}"));
+                        (me.on_info)(Info::Group);
+                    }
+                }
+            });
+        }
         *self.session.borrow_mut() = Some(s.clone());
         CURRENT.with(|c| *c.borrow_mut() = Some(s.clone()));
         let me = self.clone();

@@ -80,6 +80,13 @@
       <input id="code" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="Pairing code" aria-label="Pairing code">
       <button id="pair-go" class="plain">Pair</button>
     </div>
+    <p class="mut">Or, if the host is enrolled with your security key (<code>rb-host key enroll</code>):</p>
+    <div class="nav">
+      <button id="key-go" class="plain">Use my security key</button>
+      <label class="mut"><input type="checkbox" id="key-keep"> Remember this device</label>
+    </div>
+    <p id="key-note" class="mut hide"></p>
+    <div id="key-list"></div>
   </div>
   <p><button id="unpair" class="plain hide">Forget this host</button></p>
   <details id="conn-log" class="hide"><summary class="mut">Connection log</summary><pre id="log"></pre></details>
@@ -101,6 +108,7 @@
   <p>It shows a QR code and a pairing code. Scan the QR code with your phone, or enter the code on this page, from any device and any network. Each device pairs once and reconnects by itself after that.</p>
   <ul class="mut">
     <li><code>rb-host service install</code> keeps it running in the background and starts it again after a restart.</li>
+    <li><code>rb-host key enroll</code> lets you connect with your security key instead: touch it on the host once, then choose Use my security key here on any device. Set the key up once with Set up a key on the HP2P page.</li>
     <li><code>rb-host pair</code> shows a code for another device, <code>rb-host status</code> shows who is connected and how, and <code>rb-host doctor</code> checks Chrome, the display and the network.</li>
     <li>It uses Chrome or Chromium if one is installed. On x86_64 it downloads Chrome for Testing otherwise; on ARM, install Chromium first.</li>
   </ul>

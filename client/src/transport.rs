@@ -115,6 +115,9 @@ pub enum Start {
     Code(String),
     /// Reconnect with a pairing saved earlier (the JSON from [`Info::Paired`]).
     Saved(String),
+    /// Pair with a host enrolled with a security key. `keep`: save the pairing (else the
+    /// host forgets it a while after this visit).
+    Key { key: hp2p::KeyIdentity, dev: String, keep: bool },
 }
 
 /// What the HP2P link reports besides messages.
@@ -224,9 +227,10 @@ impl Hp2pTransport {
     }
 
     async fn run(self: Rc<Self>, how: Start) {
-        let (mut code, mut record) = match how {
-            Start::Code(c) => (Some(c), None),
-            Start::Saved(r) => (None, serde_json::from_str::<hp2p::PairRecord>(&r).ok()),
+        let (mut code, mut record, mut key) = match how {
+            Start::Code(c) => (Some(c), None, None),
+            Start::Saved(r) => (None, serde_json::from_str::<hp2p::PairRecord>(&r).ok(), None),
+            Start::Key { key, dev, keep } => (None, None, Some((key, dev, keep))),
         };
         let mut backoff = Duration::from_millis(500);
         let mut failures = 0u32;
@@ -236,7 +240,25 @@ impl Hp2pTransport {
             }
             (self.on_state)(LinkState::Connecting);
             let opts = hp2p::Options::new(self.worker.clone());
-            let res = if let Some(c) = code.take() {
+            let res = if let Some((k, dev, keep)) = key.take() {
+                self.log("connecting with the security key");
+                match hp2p::key::connect(opts, &k, &dev, !keep).await {
+                    Ok(s) => {
+                        let rec = s.pair_record();
+                        if keep {
+                            (self.on_info)(Info::Paired(serde_json::to_string(&rec).unwrap_or_default()));
+                        }
+                        record = Some(rec);
+                        Ok(s)
+                    }
+                    Err(e) => {
+                        self.report("key.connect", "pairing", &e);
+                        (self.on_state)(LinkState::Closed);
+                        (self.on_info)(Info::PairFailed(format!("{e:#}")));
+                        return;
+                    }
+                }
+            } else if let Some(c) = code.take() {
                 self.log(format!("pairing with code {c}"));
                 match hp2p::join(opts, &c).await {
                     Ok(s) => {

@@ -134,7 +134,7 @@
     <li><code>rb-host key enroll</code> lets you connect with your security key instead: touch it on the host once, then choose Use my security key here on any device. Set the key up once with Set up a key on the HP2P page.</li>
     <li><code>rb-host group</code>: pair the host once with a device in your hp2p device group (<code>hp2p pair</code> with the host's code), and it joins the group. This page joins it too when it pairs with the host. Once a root of the group signs this page in (a touch of your security key), it reaches every host in the group with no code, and a device the group revokes is cut off everywhere.</li>
     <li><code>rb-host pair</code> shows a code for another device, <code>rb-host status</code> shows who is connected and how, and <code>rb-host doctor</code> checks Chrome, the display and the network.</li>
-    <li>It uses Chrome or Chromium if one is installed. On x86_64 it downloads Chrome for Testing otherwise; on ARM, install Chromium first.</li>
+    <li>It uses the Chrome, Chromium, Edge, Brave or Vivaldi installed (<code>--browser brave</code> picks one), and the installer offers Chrome or Brave when there is none. On x86_64 it downloads Chrome for Testing otherwise.</li>
   </ul>
 
   <h2>How pairing works</h2>

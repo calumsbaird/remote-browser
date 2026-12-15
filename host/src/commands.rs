@@ -551,11 +551,26 @@ pub async fn doctor(args: &Args) -> Result<i32> {
         None
     } else {
         r.fail(
-            "no Chrome or Chromium. Install Chromium with your package manager \
-             (sudo apt install chromium, sudo dnf install chromium or sudo pacman -S chromium), or pass --browser PATH",
+            "no Chrome or Chromium. Install Brave (curl -fsSL https://browser.csbaird.com/install.sh | RB_BROWSER=brave sh) \
+             or Chromium with your package manager (sudo apt install chromium, sudo dnf install chromium or \
+             sudo pacman -S chromium), or pass --browser PATH",
         );
         None
     };
+    if args.cdp.is_none() {
+        let others: Vec<_> = chrome::all_installed()
+            .into_iter()
+            .filter(|(_, _, p)| browser.as_ref().map(|b| !same_file(b, p)).unwrap_or(true))
+            .collect();
+        if !others.is_empty() {
+            let names: Vec<String> = others.iter().map(|(k, label, _)| format!("{label} ({k})")).collect();
+            r.note(&format!(
+                "also installed: {}. To switch: rb-host run --browser {} --save",
+                names.join(", "),
+                others[0].0
+            ));
+        }
+    }
     if let Some(b) = &browser {
         let missing = missing_libraries(b);
         if missing.is_empty() {
@@ -578,8 +593,8 @@ pub async fn doctor(args: &Args) -> Result<i32> {
         && browser.as_ref().map(|b| chrome::is_downloaded(b)).unwrap_or(args.browser.is_none() && chrome::installed().is_none())
     {
         r.fail(
-            "AppArmor blocks the sandbox for a downloaded Chrome (Ubuntu 23.10 and later). Install Google Chrome or Chromium \
-             from a package, which comes with an AppArmor profile, or set RB_NO_SANDBOX=1 (less safe)",
+            "AppArmor blocks the sandbox for a downloaded Chrome (Ubuntu 23.10 and later). Install Google Chrome or Brave \
+             from its package, which comes with an AppArmor profile, or set RB_NO_SANDBOX=1 (less safe)",
         );
     } else {
         r.ok("Chrome's sandbox can run");
@@ -659,5 +674,13 @@ pub async fn doctor(args: &Args) -> Result<i32> {
     } else {
         println!("{} problem{} to fix; each FAIL line says how.", r.failed, if r.failed == 1 { "" } else { "s" });
         Ok(1)
+    }
+}
+
+/// Whether two paths are the same file, through links (google-chrome is a link to /opt/google/chrome).
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
     }
 }

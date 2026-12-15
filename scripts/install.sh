@@ -8,6 +8,8 @@
 #   RB_VERSION      a release tag such as v0.1.0 [default: the latest release]
 #   RB_INSTALL_DIR  where to put rb-host [default: ~/.local/bin]
 #   RB_BASE_URL     where the release files are [default: the GitHub release]
+#   RB_CHROME       yes, no or ask: install Google Chrome (x86_64, apt, dnf or zypper) when no
+#                   Chrome or Chromium is installed [default: ask, if there is a terminal]
 set -eu
 
 repo=calumsbaird/remote-browser
@@ -68,21 +70,67 @@ if [ -n "$missing" ]; then
 fi
 
 # The host runs the Chrome installed here, else downloads Chrome for Testing, which never
-# updates itself and whose sandbox AppArmor blocks on Ubuntu 23.10 and later. Google Chrome
-# brings its package repository (so it updates with the system) and an AppArmor profile.
+# updates itself and whose sandbox AppArmor blocks on Ubuntu 23.10 and later. Google Chrome's
+# package adds Google's repository (so it updates with the system), an AppArmor profile and
+# a setuid sandbox helper, so offer to install it.
 chrome=""
 for b in google-chrome google-chrome-stable chromium chromium-browser microsoft-edge brave-browser; do
   command -v "$b" >/dev/null 2>&1 && { chrome="$b"; break; }
 done
+[ -z "$chrome" ] && [ -x /opt/google/chrome/chrome ] && chrome=/opt/google/chrome/chrome
+deb_url=https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+rpm_url=https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm
+if [ "$(id -u)" = 0 ]; then as_root() { "$@"; }
+elif command -v sudo >/dev/null 2>&1; then as_root() { sudo "$@"; }
+else as_root() { return 1; }
+fi
+install_chrome() {
+  if command -v apt-get >/dev/null 2>&1; then
+    fetch "$deb_url" "$tmp/google-chrome.deb" || return 1
+    chmod 644 "$tmp/google-chrome.deb"
+    as_root apt-get install -y -q "$tmp/google-chrome.deb" </dev/null || return 1
+  elif command -v dnf >/dev/null 2>&1; then
+    as_root dnf install -y "$rpm_url" </dev/null || return 1
+  elif command -v zypper >/dev/null 2>&1; then
+    as_root zypper --non-interactive install "$rpm_url" </dev/null || return 1
+  else
+    return 2
+  fi
+}
 if [ -z "$chrome" ] && [ "$arch" = x86_64 ]; then
-  say ""
-  say "No Chrome is installed, so rb-host will download Chrome for Testing, which never updates."
-  say "For updates and a working sandbox, install Google Chrome first:"
-  say "  curl -fLO https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb && sudo apt install ./google-chrome-stable_current_amd64.deb   # Debian, Ubuntu"
-  say "  sudo dnf install https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm                                                  # Fedora"
+  want="${RB_CHROME:-ask}"
+  if [ "$want" = ask ]; then
+    if (: </dev/tty) 2>/dev/null; then
+      say ""
+      say "No Chrome is installed. Google Chrome updates with the system and its sandbox works under"
+      say "AppArmor; without it, rb-host downloads Chrome for Testing, which never updates."
+      printf 'Install Google Chrome now (needs sudo)? [Y/n] '
+      read -r reply </dev/tty || reply=n
+      case "$reply" in [nN]*) want=no ;; *) want=yes ;; esac
+    else
+      want=no
+    fi
+  fi
+  if [ "$want" = yes ]; then
+    say "Installing Google Chrome"
+    if install_chrome; then
+      chrome=google-chrome
+      say "Installed $(google-chrome --version 2>/dev/null | sed "s/ *$//" || echo "Google Chrome"); it updates with the system."
+    else
+      say "Couldn't install Google Chrome; rb-host will download Chrome for Testing instead."
+    fi
+  fi
+  if [ -z "$chrome" ]; then
+    say ""
+    say "For updates and a working sandbox, install Google Chrome: run this installer again in a"
+    say "terminal (or with RB_CHROME=yes), or:"
+    say "  curl -fLO $deb_url && sudo apt install ./google-chrome-stable_current_amd64.deb   # Debian, Ubuntu"
+    say "  sudo dnf install $rpm_url   # Fedora"
+  fi
 elif [ -z "$chrome" ]; then
   say ""
-  say "No Chrome or Chromium is installed. Install Chromium with your package manager first."
+  say "No Chrome or Chromium is installed, and Google makes no Linux build for ARM: install"
+  say "Chromium with your package manager."
 fi
 
 case ":$PATH:" in

@@ -18,7 +18,8 @@ const PATHS: &[&str] = &["/opt/google/chrome/chrome", "/usr/lib/chromium/chromiu
 /// How to install Google Chrome, which the host prefers to a downloaded copy: it comes with
 /// Google's package repository, so it updates with the system, and with an AppArmor profile
 /// and a setuid sandbox helper, so its sandbox runs where a downloaded copy's is blocked.
-pub const INSTALL_GOOGLE_CHROME: &str = "Install Google Chrome to get updates and a working sandbox; the host uses it by itself:\n\
+pub const INSTALL_GOOGLE_CHROME: &str = "Install Google Chrome to get updates and a working sandbox; the host uses it by itself. \
+       The installer does it (curl -fsSL https://browser.csbaird.com/install.sh | RB_CHROME=yes sh), or:\n\
        Debian, Ubuntu: curl -fLO https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb \\\n\
                        && sudo apt install ./google-chrome-stable_current_amd64.deb\n\
        Fedora:         sudo dnf install https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm";

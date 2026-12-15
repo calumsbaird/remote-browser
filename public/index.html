@@ -101,6 +101,16 @@
     <p id="key-note" class="mut hide"></p>
     <div id="key-list"></div>
   </div>
+  <div id="group" class="hide">
+    <h2>Device group</h2>
+    <p id="group-note" class="mut"></p>
+    <div class="nav">
+      <button id="group-signin" class="plain hide">Sign in with my security key</button>
+      <button id="group-go" class="plain hide">My group's hosts</button>
+      <button id="group-leave" class="plain hide">Leave the group</button>
+    </div>
+    <div id="group-list"></div>
+  </div>
   <p><button id="conn-open" class="plain">Connection details</button> <button id="unpair" class="plain hide">Forget this host</button></p>
   <details id="conn-log" class="hide"><summary class="mut">Connection log</summary><pre id="log"></pre></details>
 
@@ -122,6 +132,7 @@
   <ul class="mut">
     <li><code>rb-host service install</code> keeps it running in the background and starts it again after a restart.</li>
     <li><code>rb-host key enroll</code> lets you connect with your security key instead: touch it on the host once, then choose Use my security key here on any device. Set the key up once with Set up a key on the HP2P page.</li>
+    <li><code>rb-host group</code>: pair the host once with a device in your hp2p device group (<code>hp2p pair</code> with the host's code), and it joins the group. This page joins it too when it pairs with the host. Once a root of the group signs this page in (a touch of your security key), it reaches every host in the group with no code, and a device the group revokes is cut off everywhere.</li>
     <li><code>rb-host pair</code> shows a code for another device, <code>rb-host status</code> shows who is connected and how, and <code>rb-host doctor</code> checks Chrome, the display and the network.</li>
     <li>It uses Chrome or Chromium if one is installed. On x86_64 it downloads Chrome for Testing otherwise; on ARM, install Chromium first.</li>
   </ul>

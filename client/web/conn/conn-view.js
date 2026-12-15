@@ -1,3 +1,4 @@
+/* From calumsbaird/hp2p@4d413eb2bc04bb12acc674c9d30ff459eaef2b4f worker/public/conn-view.js (scripts/sync-conn-view.sh). */
 // The connection views: Summary, Sequence and Traffic, drawn from one snapshot of a
 // session. No imports and no build step, so any page that embeds HP2P (this demo, a remote
 // browser) can load it with conn-view.css beside it:

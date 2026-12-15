@@ -1,4 +1,5 @@
 //! remote-browser web client. All of it is Rust; the page only loads it and calls [`start`].
+mod key;
 mod mirror;
 mod transport;
 
@@ -371,6 +372,11 @@ impl App {
                 f();
             }
         });
+        let key_go: HtmlElement = el(&self.doc, "key-go")?;
+        let a = self.clone();
+        listen::<MouseEvent>(key_go.as_ref(), "click", false, move |_| {
+            wasm_bindgen_futures::spawn_local(a.clone().use_key());
+        });
         let unpair: HtmlElement = el(&self.doc, "unpair")?;
         let a = self.clone();
         listen::<MouseEvent>(unpair.as_ref(), "click", false, move |_| {
@@ -400,6 +406,59 @@ impl App {
             }
         });
         Ok(())
+    }
+
+    fn key_note(&self, text: &str) {
+        if let Some(e) = self.doc.get_element_by_id("key-note") {
+            e.set_text_content(Some(text));
+            let _ = e.class_list().toggle_with_force("hide", text.is_empty());
+        }
+    }
+
+    /// Touch the security key, find the hosts enrolled with it, and connect to one.
+    async fn use_key(self: Rc<Self>) {
+        self.key_note("Enter the key's PIN if asked, then touch it.");
+        let list_el = self.doc.get_element_by_id("key-list");
+        if let Some(l) = &list_el {
+            l.set_text_content(None);
+        }
+        let id = match key::touch(&self.worker).await {
+            Ok(id) => id,
+            Err(e) => return self.key_note(&format!("Security key: {e:#}")),
+        };
+        let hosts = match key::hosts(&id).await {
+            Ok(h) => h,
+            Err(e) => return self.key_note(&format!("Security key: {e:#}")),
+        };
+        let keep = self.doc.get_element_by_id("key-keep").and_then(|e| e.dyn_into::<HtmlInputElement>().ok()).map(|e| e.checked()).unwrap_or(false);
+        let online: Vec<_> = hosts.iter().filter(|h| h.online).cloned().collect();
+        match online.as_slice() {
+            [] if hosts.is_empty() => self.key_note("No host is enrolled with this key yet: run `rb-host key enroll` on it."),
+            [] => self.key_note("The hosts enrolled with this key are offline right now."),
+            [one] => {
+                self.key_note("");
+                self.add_log(format!("security key: connecting to {}", one.name.clone().unwrap_or_default()));
+                self.clone().start_hp2p(Start::Key { key: id, dev: one.id.clone(), keep });
+            }
+            many => {
+                self.key_note("Which host?");
+                let Some(list) = list_el else { return };
+                for h in many {
+                    let Ok(b) = self.doc.create_element("button") else { continue };
+                    let _ = b.set_attribute("class", "plain");
+                    b.set_text_content(Some(h.name.as_deref().unwrap_or("a host")));
+                    let (a, id, dev) = (self.clone(), id.clone(), h.id.clone());
+                    listen::<MouseEvent>(b.as_ref(), "click", false, move |_| {
+                        a.key_note("");
+                        if let Some(l) = a.doc.get_element_by_id("key-list") {
+                            l.set_text_content(None);
+                        }
+                        a.clone().start_hp2p(Start::Key { key: id.clone(), dev: dev.clone(), keep });
+                    });
+                    let _ = list.append_child(&b);
+                }
+            }
+        }
     }
 
     fn on_link(&self, s: LinkState) {

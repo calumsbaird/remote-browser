@@ -1520,7 +1520,7 @@ dependencies = [
 [[package]]
 name = "hp2p"
 version = "0.1.0"
-source = "git+https://github.com/calumsbaird/hp2p?rev=6b4044d4cd21a862f99b54afac4c6d7599698beb#6b4044d4cd21a862f99b54afac4c6d7599698beb"
+source = "git+https://github.com/calumsbaird/hp2p?rev=4e535db35646051ddfe64a86c72ad8b8585e8302#4e535db35646051ddfe64a86c72ad8b8585e8302"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1891,7 +1891,7 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 [[package]]
 name = "iroh"
 version = "1.7.0"
-source = "git+https://github.com/calumsbaird/hp2p?rev=6b4044d4cd21a862f99b54afac4c6d7599698beb#6b4044d4cd21a862f99b54afac4c6d7599698beb"
+source = "git+https://github.com/calumsbaird/hp2p?rev=4e535db35646051ddfe64a86c72ad8b8585e8302#4e535db35646051ddfe64a86c72ad8b8585e8302"
 dependencies = [
  "backon",
  "blake3",

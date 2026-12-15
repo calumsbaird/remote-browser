@@ -13,6 +13,7 @@ remote-browser runs a normal browser on a Linux machine you control. You use it 
 - **Pixels and the page, mixed.** The whole window is streamed as the baseline, and the page itself is mirrored where that is faster and safe, so text stays sharp and canvas and video still work.
 - **Peer to peer.** A session starts straight away through a connection manager on your own domain, then moves to the fastest path the network allows (same LAN, direct, hole punched, or relayed) without a pause. Every byte is encrypted end to end, so relays see only ciphertext.
 - **Pair with a short code or a link.** A new device pairs once with a short code, a one-time link or a QR code, then the two ends pin each other's keys. No accounts.
+- **Or just carry a security key.** Enroll the host with your YubiKey once (`rb-host key enroll`). After that, open the client on any device, choose **Use my security key** and touch the key: no code. This uses HP2P's security keys, so the connection manager can't connect in your place ([how it works](https://github.com/calumsbaird/hp2p#security-keys)).
 - **Open source and self-hostable.** It works on your own domain with no shared service carrying your sessions.
 
 Networking comes from [HP2P (Happy 2P Eyeballs)](https://github.com/calumsbaird/hp2p), a separate library that other projects can use on their own.
@@ -33,6 +34,8 @@ rb-host service install    # or run it in the background, started at login (syst
 rb-host pair               # a code for another device, any time
 rb-host status             # running? paired devices, and how each one is connected now
 rb-host devices            # paired devices; rb-host unpair NAME forgets one
+rb-host key enroll         # with a YubiKey: touch it here once, then on any device to connect
+                           # (needs fido2-tools; the key is set up once on the HP2P page)
 rb-host doctor             # checks Chrome, its sandbox and libraries, the display, the network
 rb-host run --save --listen 0.0.0.0:8080   # change a start option and keep it (rb-host config shows them)
 ```

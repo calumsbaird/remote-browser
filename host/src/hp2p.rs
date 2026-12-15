@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use hp2p::{Options, PairRecord, Session};
+use hp2p::{KeyIdentity, Options, PairRecord, Session};
 use iroh::endpoint::{RecvStream, SendStream};
 use rb_proto::{ToClient, ToHost};
 use tokio::sync::mpsc;
@@ -55,6 +55,8 @@ pub async fn run(cfg: Config, cmds: mpsc::Sender<Cmd>) -> Result<()> {
     for (path, rec) in saved {
         tokio::spawn(peer_loop(cfg.clone(), path, rec, None, cmds.clone()));
     }
+    // Enrolled with a security key (`rb-host key enroll`): answer the key's holders.
+    tokio::spawn(key_watch(cfg.clone(), cmds.clone()));
     if !cfg.pair {
         state::update(|s| s.pairing_off = true);
         std::future::pending::<()>().await;
@@ -93,6 +95,137 @@ pub async fn run(cfg: Config, cmds: mpsc::Sender<Cmd>) -> Result<()> {
             }
         }
     }
+}
+
+// ---------- security keys ----------
+
+/// What this host says it is in a key's group, so other hp2p apps leave it alone and the
+/// remote browser client finds it.
+pub const KEY_APP: &str = "remote-browser";
+/// A visit (a browser that touched the key without keeping the pairing) is forgotten this
+/// long after it ends.
+const VISIT_GONE: Duration = Duration::from_secs(600);
+
+/// Where the key enrollment is kept: beside the pairings folder.
+pub fn key_path(pairs: &Path) -> PathBuf {
+    pairs.parent().unwrap_or(pairs).join("key.json")
+}
+
+pub fn load_key(pairs: &Path) -> Option<KeyIdentity> {
+    std::fs::read(key_path(pairs)).ok().and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+pub fn save_key(pairs: &Path, id: &KeyIdentity) -> Result<()> {
+    make_private_dir(pairs.parent().unwrap_or(pairs))?;
+    let path = key_path(pairs);
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_extension("tmp");
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+    f.write_all(&serde_json::to_vec_pretty(id)?)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// Keep the key's lobby open while this host is enrolled, picking up `rb-host key enroll`
+/// and `rb-host key leave` while it runs.
+async fn key_watch(cfg: Arc<Config>, cmds: mpsc::Sender<Cmd>) {
+    let mut current: Option<(String, tokio::task::JoinHandle<()>)> = None;
+    loop {
+        let id = load_key(&cfg.dir);
+        let want = id.as_ref().and_then(|i| Some(format!("{}/{}", i.group(), i.device.clone()?)));
+        if want.as_deref() != current.as_ref().map(|c| c.0.as_str()) {
+            if let Some((_, h)) = current.take() {
+                h.abort();
+                info!("left the security key's group");
+            }
+            if let (Some(w), Some(id)) = (want, id) {
+                info!("enrolled with a security key as \"{}\": any device you touch it on can connect", id.name.clone().unwrap_or_default());
+                current = Some((w, tokio::spawn(key_lobby(cfg.clone(), id, cmds.clone()))));
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+async fn key_lobby(cfg: Arc<Config>, mut id: KeyIdentity, cmds: mpsc::Sender<Cmd>) {
+    // The Worker this host runs with, whichever it enrolled on.
+    id.worker = cfg.worker.clone();
+    let opts = options(&cfg.worker);
+    let mut lobby = match hp2p::key::lobby(&opts, &id) {
+        Ok(l) => l,
+        Err(e) => return warn!("security key: {e:#}"),
+    };
+    loop {
+        let knock = match lobby.next().await {
+            Ok(k) => k,
+            Err(e) => return warn!("security key lobby closed: {e:#}"),
+        };
+        let (cfg, id, opts, cmds) = (cfg.clone(), id.clone(), opts.clone(), cmds.clone());
+        tokio::spawn(async move {
+            let s = match Box::pin(hp2p::key::answer(&opts, &id, &knock)).await {
+                Ok(s) => s,
+                Err(e) => {
+                    warn!("a security key pairing failed: {e:#}");
+                    report("key.answer", "pairing", &cfg.worker, &e);
+                    return;
+                }
+            };
+            let rec = s.pair_record();
+            if knock.temp {
+                info!("a device connected with the security key, for this visit");
+                visit_loop(cfg, rec, s, cmds).await;
+            } else {
+                let path = cfg.dir.join(format!("{}.json", &rec.peer[..16.min(rec.peer.len())]));
+                match save(&path, &rec) {
+                    Ok(()) => info!("paired with a device through the security key; it reconnects with no key from now on"),
+                    Err(e) => warn!("paired, but couldn't save the pairing: {e:#}"),
+                }
+                prune(&cfg.dir);
+                peer_loop(cfg, path, rec, Some(s), cmds).await;
+            }
+        });
+    }
+}
+
+/// Serve a visit like a pairing, kept in a file only while it lasts (so `rb-host unpair`
+/// can end it), and dropped once the device has been gone [`VISIT_GONE`].
+async fn visit_loop(cfg: Arc<Config>, rec: PairRecord, first: Session, cmds: mpsc::Sender<Cmd>) {
+    let dir = cfg.dir.join("visits");
+    let _ = make_private_dir(&dir);
+    let path = dir.join(format!("{}.json", &rec.peer[..16.min(rec.peer.len())]));
+    if let Err(e) = save(&path, &rec) {
+        warn!("couldn't note the visit: {e:#}");
+    }
+    let short = short_id(&rec.peer);
+    let mut next = Some(first);
+    let mut deadline = tokio::time::Instant::now() + VISIT_GONE;
+    while path.exists() {
+        let s = match next.take() {
+            Some(s) => s,
+            None => {
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                match tokio::time::timeout_at(deadline, hp2p::reconnect(options(""), &rec)).await {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(_)) => {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+            }
+        };
+        next = serve(s, &short, &path, &cmds).await;
+        deadline = tokio::time::Instant::now() + VISIT_GONE;
+    }
+    let _ = std::fs::remove_file(&path);
+    state::update(|s| {
+        s.devices.remove(&short);
+    });
+    info!(device = %short, "visit over");
 }
 
 fn options(worker: &str) -> Options {

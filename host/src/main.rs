@@ -16,6 +16,9 @@ USAGE:
   rb-host status          Is it running, which devices are paired, how each one is connected
   rb-host devices         List paired devices
   rb-host unpair NAME     Forget a paired device (NAME from `rb-host devices`, or `all`)
+  rb-host key enroll      With a security key (YubiKey): touch it here once, then from any
+                          device touch it to connect, with no code (`--name NAME`;
+                          needs fido2-tools). `rb-host key` shows it, `key leave` stops it
   rb-host doctor          Check Chrome, the display, the network and the setup
   rb-host service install Start the host at login and keep it running (systemd user service)
   rb-host service remove  Stop doing that; `rb-host service status` shows how it is doing
@@ -253,6 +256,7 @@ async fn dispatch(words: Vec<String>) -> Result<i32> {
         "unpair" if rest.len() == 1 => commands::unpair(&parse(&[])?, &rest[0]),
         "unpair" => bail!("say which device to forget: `rb-host unpair NAME` (names from `rb-host devices`), or `rb-host unpair all`"),
         "doctor" if none => commands::doctor(&parse(&[])?).await,
+        "key" => commands::key(&parse(&[])?, rest).await,
         "service" if rest.len() == 1 => commands::service(&rest[0]),
         "service" => bail!("use `rb-host service install`, `rb-host service remove` or `rb-host service status`"),
         "config" if none => commands::config(),

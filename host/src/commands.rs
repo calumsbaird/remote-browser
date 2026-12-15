@@ -175,6 +175,83 @@ pub fn unpair(args: &Args, name: &str) -> Result<i32> {
     Ok(0)
 }
 
+/// `rb-host key [enroll [--name NAME] [--rp ID] | leave]`.
+pub async fn key(args: &Args, rest: &[String]) -> Result<i32> {
+    let opt = |k: &str| rest.iter().position(|w| w == k).and_then(|i| rest.get(i + 1)).cloned();
+    match rest.first().map(String::as_str) {
+        None | Some("status") => {
+            match hp2p::load_key(&args.pairs) {
+                Some(id) => {
+                    println!("Enrolled with a security key as \"{}\" (site {}).", id.name.unwrap_or_default(), id.rp_id);
+                    println!("Touch the key on any device at {} to connect; `rb-host key leave` stops that.", args.site);
+                }
+                None => println!("Not enrolled with a security key. `rb-host key enroll` (needs `fido2-tools`) lets you connect from any device by touching your YubiKey."),
+            }
+            Ok(0)
+        }
+        Some("enroll") => {
+            let worker = ::hp2p::Options::new(args.worker.clone());
+            let rp = match opt("--rp") {
+                Some(rp) => rp,
+                None => ::hp2p::key::rp_id(&worker).await.context("asking the HP2P Worker which site the key is for")?,
+            };
+            let prf = match std::env::var("HP2P_INSECURE_TEST_PRF") {
+                Ok(h) => {
+                    eprintln!("rb-host: using HP2P_INSECURE_TEST_PRF instead of a security key (tests only)");
+                    hex_decode(&h)?
+                }
+                Err(_) => {
+                    eprintln!("Security key: enter its PIN if asked, then touch it when it blinks.");
+                    ::hp2p::key::fido2::derive(&rp)
+                        .map_err(|e| if format!("{e:#}").contains("no hp2p credential") {
+                            anyhow::anyhow!("this key isn't set up for {rp} yet: use Set up a key on {} (or `hp2p key setup`), then try again", args.worker)
+                        } else { e })?
+                        .to_vec()
+                }
+            };
+            let mut id = ::hp2p::KeyIdentity::from_prf(&args.worker, &rp, &prf)?;
+            if let Some(cur) = hp2p::load_key(&args.pairs).filter(|c| c.group() == id.group()) {
+                id = cur;
+            }
+            id.app = Some(hp2p::KEY_APP.into());
+            let name = opt("--name").unwrap_or_else(|| format!("browser on {}", host_name()));
+            id.enroll(&name, None);
+            hp2p::save_key(&args.pairs, &id)?;
+            let running = state::running(&state::default_path()).is_some();
+            println!(
+                "Enrolled as \"{name}\". Open {} on any device and choose Use my security key.{}",
+                args.site,
+                if running { "" } else { " (Start the host with `rb-host` first.)" }
+            );
+            Ok(0)
+        }
+        Some("leave") => {
+            let Some(id) = hp2p::load_key(&args.pairs) else {
+                println!("Not enrolled with a security key.");
+                return Ok(0);
+            };
+            let _ = std::fs::remove_file(hp2p::key_path(&args.pairs));
+            if let Some(dev) = &id.device {
+                let _ = ::hp2p::key::forget(&::hp2p::Options::new(args.worker.clone()), &id, dev).await;
+            }
+            println!("Left: touching the key no longer reaches this host. Devices paired through it stay paired (`rb-host unpair`).");
+            Ok(0)
+        }
+        Some(w) => bail!("`rb-host key` takes enroll, leave or nothing, not {w}"),
+    }
+}
+
+fn hex_decode(h: &str) -> Result<Vec<u8>> {
+    (0..h.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(h.get(i..i + 2).unwrap_or("x"), 16).context("bad hex"))
+        .collect()
+}
+
+fn host_name() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname").map(|s| s.trim().to_string()).ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "this machine".into())
+}
+
 pub fn config() -> Result<i32> {
     let path = config_path();
     match std::fs::read_to_string(&path) {

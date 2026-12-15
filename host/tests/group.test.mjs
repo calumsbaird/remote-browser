@@ -14,14 +14,19 @@ import { execFileSync, spawn } from "node:child_process";
 import { rmSync, mkdirSync } from "node:fs";
 const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
-const WORKER = "http://localhost:8787", SITE = "http://localhost:9000";
+// Live: HP2P_TEST_WORKER and HP2P_TEST_SITE (https), HP2P_TEST_RP the Worker's KEY_RP_ID; an
+// HTTPS proxy in the environment is used by every part.
+const WORKER = process.env.HP2P_TEST_WORKER ?? "http://localhost:8787", SITE = process.env.HP2P_TEST_SITE ?? "http://localhost:9000";
+const LIVE = WORKER.startsWith("https://");
+const RP = process.env.HP2P_TEST_RP ?? "localhost";
+const PROXY = LIVE ? process.env.HTTPS_PROXY ?? process.env.https_proxy ?? null : null;
 const ROOT = new URL("../..", import.meta.url).pathname;
 const BIN = `${ROOT}target/debug/rb-host`;
 const HP2P = process.env.HP2P_BIN ?? `${ROOT}../hp2p/target/debug/hp2p`;
 const HOME = "/tmp/rbgroup";
 rmSync(HOME, { recursive: true, force: true }); mkdirSync(HOME);
 const env = { ...process.env, HOME, RB_NO_SANDBOX: "1", RUST_LOG: "rb_host=info" };
-for (const k of ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]) delete env[k];
+if (!LIVE) for (const k of ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]) delete env[k];
 const denv = { ...env, HP2P_HOME: `${HOME}/hp2p`, HP2P_NAME: "laptop", HP2P_NO_REPORTS: "1" };
 const hp2p = (args, extra = {}) => execFileSync(HP2P, args, { env: { ...denv, ...extra }, encoding: "utf8" });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -40,14 +45,14 @@ try { hp2p(["down"]); } catch {}
 hp2p(["up", "--worker", WORKER]);
 console.log(hp2p(["group", "create"]).trim());
 
-const web = spawn("python3", ["-m", "http.server", "9000", "--bind", "127.0.0.1", "-d", `${ROOT}client/web`], { stdio: "ignore" });
+const web = LIVE ? null : spawn("python3", ["-m", "http.server", "9000", "--bind", "127.0.0.1", "-d", `${ROOT}client/web`], { stdio: "ignore" });
 const host = spawn(BIN, ["run", "--display", "headless", "--worker", WORKER, "--site", SITE, "--listen", "127.0.0.1:8099", "--no-video"], { env });
 let hostLog = "";
 host.stderr.on("data", (d) => (hostLog += d));
 host.stdout.on("data", (d) => (hostLog += d));
 const plain = () => hostLog.replace(/\x1b\[[0-9;]*m/g, "");
 const codes = () => [...plain().matchAll(/pairing code (\d+(?:-[a-z]+){4})/g)].map((m) => m[1]);
-const browser = await chromium.launch();
+const browser = await chromium.launch(PROXY ? { proxy: { server: PROXY } } : {});
 try {
   await until(() => codes().length > 0, "rb-host shows a pairing code");
   // 1. The daemon pairs with the host: the host joins, signed in by the daemon's key file.
@@ -58,13 +63,13 @@ try {
 
   // 2. The page pairs with the host by code: it joins, pending.
   await until(() => codes().length > 1 && codes().at(-1) !== first, "rb-host shows a new code");
-  const page = await browser.newPage();
+  const page = await (await browser.newContext(PROXY ? { ignoreHTTPSErrors: true } : {})).newPage();
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
   const cdp = await page.context().newCDPSession(page);
   await cdp.send("WebAuthn.enable");
   await cdp.send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", ctap2Version: "ctap2_1", transport: "usb", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, hasPrf: true, automaticPresenceSimulation: true } });
-  await page.goto(`${SITE}/?worker=${WORKER}`);
+  await page.goto(LIVE ? SITE : `${SITE}/?worker=${WORKER}`);
   await page.fill("#code", codes().at(-1));
   await page.click("#pair-go");
   const link = () => page.evaluate(() => document.querySelector("[data-link]")?.getAttribute("data-link"));
@@ -72,14 +77,14 @@ try {
   await until(() => page.evaluate(() => !document.getElementById("group-signin").classList.contains("hide")), "the page joined the group, waiting to be signed in");
 
   // 3. A security key as a root, and the page signs itself in with it.
-  const prf = await page.evaluate(async () => {
+  const prf = await page.evaluate(async (rp) => {
     const te = new TextEncoder();
-    await navigator.credentials.create({ publicKey: { challenge: new Uint8Array(32), rp: { id: "localhost", name: "hp2p" }, user: { id: te.encode("hp2p-identity"), name: "hp2p", displayName: "hp2p" },
+    await navigator.credentials.create({ publicKey: { challenge: new Uint8Array(32), rp: { id: rp, name: "hp2p" }, user: { id: te.encode("hp2p-identity"), name: "hp2p", displayName: "hp2p" },
       pubKeyCredParams: [{ type: "public-key", alg: -7 }], authenticatorSelection: { residentKey: "required", userVerification: "required" }, extensions: { prf: {} } } });
-    const c = await navigator.credentials.get({ publicKey: { challenge: new Uint8Array(32), rpId: "localhost", userVerification: "required", allowCredentials: [], extensions: { prf: { eval: { first: te.encode("hp2p identity v1") } } } } });
+    const c = await navigator.credentials.get({ publicKey: { challenge: new Uint8Array(32), rpId: rp, userVerification: "required", allowCredentials: [], extensions: { prf: { eval: { first: te.encode("hp2p identity v1") } } } } });
     return [...new Uint8Array(c.getClientExtensionResults().prf.results.first)].map((b) => b.toString(16).padStart(2, "0")).join("");
-  });
-  console.log(hp2p(["group", "add-key", "--rp", "localhost", "--label", "virtual key"], { HP2P_INSECURE_TEST_PRF: prf }).trim());
+  }, RP);
+  console.log(hp2p(["group", "add-key", "--rp", RP, "--label", "virtual key"], { HP2P_INSECURE_TEST_PRF: prf }).trim());
   await sleep(2000);
   await page.reload(); // picks the new root list up from the Worker
   await until(async () => (await link()) === "open", "the page reconnected to the host");
@@ -92,7 +97,7 @@ try {
   await sleep(3000);
   await page.evaluate(() => document.getElementById("group-go").click());
   await until(async () => (await link()) === "open", "the page reached the host through the group, with no code");
-  check(/connected through the device group/.test(plain()), "rb-host served it as a group device");
+  await until(() => /connected through the device group/.test(plain()), "rb-host served it as a group device", 20);
 
   // 5. Revoke the page from the daemon: the host drops it.
   const members = hp2p(["group"]);
@@ -108,6 +113,6 @@ try {
   console.log("host log:\n" + plain().split("\n").filter((l) => /group|device|pair|visit|warn|WARN/i.test(l)).slice(-30).join("\n"));
   throw e;
 } finally {
-  host.kill("SIGTERM"); web.kill(); await browser.close();
+  host.kill("SIGTERM"); web?.kill(); await browser.close();
   try { hp2p(["down"]); } catch {}
 }

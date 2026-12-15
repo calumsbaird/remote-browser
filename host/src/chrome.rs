@@ -12,14 +12,26 @@ use crate::display::find_on_path;
 /// Where Google lists the current Chrome for Testing builds.
 pub const INDEX: &str = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
 
-const NAMES: &[&str] = &["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "brave-browser"];
-const PATHS: &[&str] = &["/opt/google/chrome/chrome", "/usr/lib/chromium/chromium", "/usr/lib/chromium-browser/chromium-browser"];
+/// The browsers the host knows by name, in the order it picks one when none is given: each
+/// with its commands and the places its packages put it.
+pub const KINDS: &[(&str, &str, &[&str], &[&str])] = &[
+    ("chrome", "Google Chrome", &["google-chrome", "google-chrome-stable"], &["/opt/google/chrome/chrome"]),
+    (
+        "chromium",
+        "Chromium",
+        &["chromium", "chromium-browser"],
+        &["/usr/lib/chromium/chromium", "/usr/lib/chromium-browser/chromium-browser"],
+    ),
+    ("edge", "Microsoft Edge", &["microsoft-edge", "microsoft-edge-stable"], &["/opt/microsoft/msedge/msedge"]),
+    ("brave", "Brave", &["brave-browser", "brave"], &["/opt/brave.com/brave/brave"]),
+    ("vivaldi", "Vivaldi", &["vivaldi", "vivaldi-stable"], &["/opt/vivaldi/vivaldi"]),
+];
 
 /// How to install Google Chrome, which the host prefers to a downloaded copy: it comes with
 /// Google's package repository, so it updates with the system, and with an AppArmor profile
 /// and a setuid sandbox helper, so its sandbox runs where a downloaded copy's is blocked.
-pub const INSTALL_GOOGLE_CHROME: &str = "Install Google Chrome to get updates and a working sandbox; the host uses it by itself. \
-       The installer does it (curl -fsSL https://browser.csbaird.com/install.sh | RB_CHROME=yes sh), or:\n\
+pub const INSTALL_GOOGLE_CHROME: &str = "Install Google Chrome (or Brave) to get updates and a working sandbox; the host uses it by itself. \
+       The installer does it (curl -fsSL https://browser.csbaird.com/install.sh | RB_BROWSER=chrome sh, or RB_BROWSER=brave), or:\n\
        Debian, Ubuntu: curl -fLO https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb \\\n\
                        && sudo apt install ./google-chrome-stable_current_amd64.deb\n\
        Fedora:         sudo dnf install https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm";
@@ -29,9 +41,44 @@ pub fn is_downloaded(browser: &Path) -> bool {
     browser.starts_with(cache_dir())
 }
 
-/// The Chrome installed on this machine, if any.
+/// Where the browser of one kind is installed, if it is.
+fn find_kind(names: &[&str], paths: &[&str]) -> Option<PathBuf> {
+    names.iter().find_map(|n| find_on_path(n)).or_else(|| paths.iter().map(PathBuf::from).find(|p| p.is_file()))
+}
+
+/// The browser installed on this machine, if any: Google Chrome first, then the others in
+/// the order of [`KINDS`].
 pub fn installed() -> Option<PathBuf> {
-    NAMES.iter().find_map(|n| find_on_path(n)).or_else(|| PATHS.iter().map(PathBuf::from).find(|p| p.is_file()))
+    KINDS.iter().find_map(|(_, _, names, paths)| find_kind(names, paths))
+}
+
+/// Every browser installed that the host knows by name: (name, label, path).
+pub fn all_installed() -> Vec<(&'static str, &'static str, PathBuf)> {
+    KINDS.iter().filter_map(|(k, label, names, paths)| find_kind(names, paths).map(|p| (*k, *label, p))).collect()
+}
+
+/// What `--browser` names: a browser by name (chrome, chromium, edge, brave, vivaldi), or a path.
+pub fn resolve(given: &str) -> Result<PathBuf> {
+    if given.contains('/') {
+        return Ok(PathBuf::from(given));
+    }
+    let key = given.to_ascii_lowercase();
+    match KINDS.iter().find(|(k, _, names, _)| *k == key || names.contains(&key.as_str())) {
+        Some((k, label, names, paths)) => find_kind(names, paths).with_context(|| {
+            if matches!(*k, "chrome" | "brave") {
+                format!(
+                    "{label} isn't installed. Install it (the installer can: curl -fsSL https://browser.csbaird.com/install.sh | RB_BROWSER={k} sh), \
+                     or pass the browser's path to --browser"
+                )
+            } else {
+                format!("{label} isn't installed. Install it with your package manager, or pass the browser's path to --browser")
+            }
+        }),
+        None => find_on_path(given).with_context(|| {
+            let known: Vec<&str> = KINDS.iter().map(|k| k.0).collect();
+            format!("no browser called {given}: use one of {}, or a path", known.join(", "))
+        }),
+    }
 }
 
 /// The folder downloaded copies go in.
@@ -158,6 +205,16 @@ fn unzip(data: &[u8], into: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn browser_by_name_or_path() {
+        assert_eq!(resolve("/opt/x/brave").unwrap(), PathBuf::from("/opt/x/brave"));
+        assert!(resolve("netscape").unwrap_err().to_string().contains("chrome, chromium, edge, brave, vivaldi"));
+        if find_kind(&["brave-browser", "brave"], &["/opt/brave.com/brave/brave"]).is_none() {
+            assert!(resolve("Brave").unwrap_err().to_string().contains("RB_BROWSER=brave"));
+        }
+    }
+
     use super::*;
 
     #[test]

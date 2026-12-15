@@ -27,7 +27,7 @@ On the Linux machine the browser should run on (x86_64 or aarch64, glibc 2.31 or
 curl -fsSL https://browser.csbaird.com/install.sh | sh
 ```
 
-It downloads the `rb-host` binary for this machine from the latest [release](https://github.com/calumsbaird/remote-browser/releases), checks its SHA-256 and puts it in `~/.local/bin` (`RB_INSTALL_DIR` changes that, `RB_VERSION=v0.1.0` picks a release). If no Chrome is installed it offers to install Google Chrome, so the browser updates with the system and its sandbox works under AppArmor. The same script is on each release, at `https://github.com/calumsbaird/remote-browser/releases/latest/download/install.sh`. No Rust or build tools are needed. Besides Chrome, the binary uses three libraries that every desktop Linux and anything that runs Chrome already has: libxkbcommon, pixman and libgbm; the installer says how to add any that are missing.
+It downloads the `rb-host` binary for this machine from the latest [release](https://github.com/calumsbaird/remote-browser/releases), checks its SHA-256 and puts it in `~/.local/bin` (`RB_INSTALL_DIR` changes that, `RB_VERSION=v0.1.0` picks a release). If no Chromium browser is installed it offers to install Google Chrome or Brave, so the browser updates with the system and its sandbox works under AppArmor. The same script is on each release, at `https://github.com/calumsbaird/remote-browser/releases/latest/download/install.sh`. No Rust or build tools are needed. Besides Chrome, the binary uses three libraries that every desktop Linux and anything that runs Chrome already has: libxkbcommon, pixman and libgbm; the installer says how to add any that are missing.
 
 ```sh
 rb-host                    # start it: shows a QR code and a code to pair a device
@@ -68,17 +68,18 @@ On a 2019 laptop (Intel UHD 630) playing 60 fps video, the GPU path shows 54 fra
 
 For the GPU path the user running the host needs access to `/dev/dri/renderD*` (the `render` group, or a desktop login), and the GPU's drivers: Mesa for drawing on Intel and AMD, with `intel-media-va-driver` (Intel, Broadwell and later) or Mesa's VA-API driver (`mesa-va-drivers`, AMD) for encoding; on Nvidia, the proprietary driver 470 or later, whose `libnvidia-encode` and `libcuda` NVENC loads. VA-API and NVENC are loaded when the host starts encoding, so a host built on one machine runs on another without them. `RB_GPU=/dev/dri/renderD129` picks the GPU to draw on (`none` draws in software), and `RB_ENCODER=vaapi`, `nvenc` or `software` picks the encoder; the log says which are in use.
 
-The browser is the Chrome or Chromium installed on the machine. Where there is none, the host downloads Chrome for Testing into `~/.cache/remote-browser` on first run, as Puppeteer and Playwright do (`--no-download` turns that off).
+The browser is the one installed on the machine: Google Chrome first, then Chromium, Microsoft Edge, Brave and Vivaldi. `--browser` picks another by name (`chrome`, `chromium`, `edge`, `brave`, `vivaldi`) or by path, and `--save` keeps it, so `rb-host run --browser brave --save` switches to Brave for good; `rb-host doctor` lists the others installed. Where there is none, the host downloads Chrome for Testing into `~/.cache/remote-browser` on first run, as Puppeteer and Playwright do (`--no-download` turns that off).
 
-Google Chrome itself is the best choice, and the host uses it whenever it is installed, ahead of a copy it downloaded earlier. Its package adds Google's repository, so it updates with the rest of the system, and it comes with an AppArmor profile and a setuid sandbox helper, so its sandbox runs on Ubuntu 23.10 and later, where AppArmor blocks the sandbox of a downloaded copy. Chrome for Testing never updates itself. On x86_64 the installer offers to install Google Chrome when no Chrome or Chromium is installed (with apt, dnf or zypper, using sudo); `RB_CHROME=yes` installs it without asking and `RB_CHROME=no` skips it, and running the installer again on a machine that already has rb-host adds Chrome the same way. By hand:
+A browser from its package is the better choice: Google's and Brave's packages add their repository, so the browser updates with the rest of the system, and come with an AppArmor profile (and Chrome a setuid sandbox helper), so the sandbox runs on Ubuntu 23.10 and later, where AppArmor blocks the sandbox of a downloaded copy. Chrome for Testing never updates itself. When no browser is installed, the installer offers Google Chrome (x86_64; apt, dnf or zypper, with sudo) or Brave (through [Brave's own installer](https://brave.com/linux/), x86_64 and ARM). `RB_BROWSER=chrome` or `RB_BROWSER=brave` installs one without asking, also where another browser is installed, and `RB_BROWSER=no` skips it. By hand:
 
 ```sh
 curl -fLO https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
-sudo apt install ./google-chrome-stable_current_amd64.deb          # Debian, Ubuntu
-sudo dnf install https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm   # Fedora
+sudo apt install ./google-chrome-stable_current_amd64.deb          # Chrome on Debian, Ubuntu
+sudo dnf install https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm   # Chrome on Fedora
+curl -fsS https://dl.brave.com/install.sh | sh                     # Brave, most distributions
 ```
 
-A running browser keeps its version until it restarts, so restart rb-host (`systemctl --user restart rb-host` for the service) after Chrome updates. The profile carries over from Chrome for Testing, as Chrome is the same or newer. Google ships no Linux build for ARM: there, install Chromium.
+A running browser keeps its version until it restarts, so restart rb-host (`systemctl --user restart rb-host` for the service) after the browser updates. The profile carries over between Chromium browsers of the same or a newer version. Google ships no Linux build of Chrome for ARM: there, use Brave or Chromium.
 
 It runs as a normal headful browser with its own persistent profile (`--profile`), so logins stay between runs. It can't share your desktop Chrome's profile: Chrome no longer allows DevTools control of its default profile. The host drives it over a pipe, so no DevTools port is open, and stops it and its display when it exits.
 

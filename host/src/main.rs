@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
-use rb_host::{cdp::Cdp, display::Mode, driver, hp2p, launch, server, state};
+use rb_host::{cdp::Cdp, chrome, display::Mode, driver, hp2p, launch, server, state};
 use tracing::{info, warn};
 
 mod commands;
@@ -31,7 +31,9 @@ USAGE:
 START OPTIONS (rb-host [run] [OPTIONS]):
   --save             Remember these options: plain `rb-host` (and the service) uses them
   --listen ADDR      Address to serve on [default: 127.0.0.1:8080]
-  --browser PATH     Chrome or Chromium to run [default: the one installed, else
+  --browser NAME     The browser to run: chrome, chromium, edge, brave or vivaldi (the one
+                     installed), or its path. With --save it stays the default
+                     [default: the first installed of those, in that order, else
                      Chrome for Testing, downloaded into ~/.cache/remote-browser]
   --no-download      Never download Chrome; fail if none is installed
   --profile DIR      Browser profile folder [default: ~/.local/share/remote-browser/profile]
@@ -159,7 +161,7 @@ fn apply(a: &mut Args, words: &[String]) -> Result<()> {
         let mut val = || it.next().cloned().with_context(|| format!("{arg} needs a value, e.g. {arg} {}", example(arg)));
         match arg.as_str() {
             "--listen" => a.listen = val()?.parse().context("--listen takes an address like 127.0.0.1:8080")?,
-            "--browser" => a.browser = Some(val()?.into()),
+            "--browser" => a.browser = Some(chrome::resolve(&val()?)?),
             "--profile" => a.profile = val()?.into(),
             "--headless" => a.display = Mode::Headless,
             "--display" => a.display = val()?.parse()?,
@@ -185,6 +187,7 @@ fn example(opt: &str) -> &'static str {
     match opt {
         "--listen" => "0.0.0.0:8080",
         "--display" => "xvfb",
+        "--browser" => "brave",
         "--quality" => "80",
         "--worker" | "--site" => "https://example.com",
         _ => "VALUE",

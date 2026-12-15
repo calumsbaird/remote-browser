@@ -4,19 +4,29 @@ members = ["proto", "host", "client"]
 default-members = ["proto", "host"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 publish = false
 license = "MIT OR Apache-2.0"
 
 # HP2P, the peer to peer layer (github.com/calumsbaird/hp2p), pinned to one commit.
 [workspace.dependencies]
-hp2p = { git = "https://github.com/calumsbaird/hp2p", rev = "4d413eb2bc04bb12acc674c9d30ff459eaef2b4f" }
+hp2p = { git = "https://github.com/calumsbaird/hp2p", rev = "a4a6e3cf133d46cd1a1ef96dba59ad237b932650" }
 
 # HP2P needs its patched iroh (adds paths learned on a live connection); take it from the
 # same commit.
 [patch.crates-io]
-iroh = { git = "https://github.com/calumsbaird/hp2p", rev = "4d413eb2bc04bb12acc674c9d30ff459eaef2b4f" }
+iroh = { git = "https://github.com/calumsbaird/hp2p", rev = "a4a6e3cf133d46cd1a1ef96dba59ad237b932650" }
+
+# ML-DSA (device group signatures) is slow unoptimised: optimise it in debug builds too.
+[profile.dev.package.ml-dsa]
+opt-level = 3
+[profile.dev.package.module-lattice]
+opt-level = 3
+[profile.dev.package.sha3]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3
 
 [profile.release]
 lto = true

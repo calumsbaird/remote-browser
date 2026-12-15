@@ -248,6 +248,20 @@ fn hex_decode(h: &str) -> Result<Vec<u8>> {
         .collect()
 }
 
+/// `rb-host group [leave|off|on]`.
+pub async fn group(args: &Args, rest: &[String]) -> Result<i32> {
+    use rb_host::group;
+    let msg = match rest.first().map(String::as_str) {
+        None | Some("status") => group::status(&args.pairs),
+        Some("leave") => group::leave(&args.pairs).await?,
+        Some("off") => group::set_off(&args.pairs, true)?,
+        Some("on") => group::set_off(&args.pairs, false)?,
+        Some(s) => bail!("use `rb-host group`, `rb-host group leave`, `rb-host group off` or `rb-host group on`, not `{s}`"),
+    };
+    println!("{msg}");
+    Ok(0)
+}
+
 fn host_name() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname").map(|s| s.trim().to_string()).ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "this machine".into())
 }

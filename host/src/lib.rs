@@ -4,6 +4,7 @@ pub mod compositor;
 pub mod chrome;
 pub mod display;
 pub mod driver;
+pub mod group;
 pub mod hp2p;
 pub mod launch;
 pub mod mirror;

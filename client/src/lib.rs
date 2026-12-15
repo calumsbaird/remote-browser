@@ -1,4 +1,5 @@
 //! remote-browser web client. All of it is Rust; the page only loads it and calls [`start`].
+mod group;
 mod key;
 mod mirror;
 mod transport;
@@ -345,6 +346,7 @@ impl App {
                 self.add_log(format!("route: {} ({}){rtt}", r.short, r.name));
             }
             Info::Log(l) => self.add_log(l),
+            Info::Group => self.render_group(),
         }
     }
 
@@ -405,6 +407,31 @@ impl App {
         listen::<MouseEvent>(key_go.as_ref(), "click", false, move |_| {
             wasm_bindgen_futures::spawn_local(a.clone().use_key());
         });
+        let a = self.clone();
+        listen::<MouseEvent>(el::<HtmlElement>(&self.doc, "group-signin")?.as_ref(), "click", false, move |_| {
+            wasm_bindgen_futures::spawn_local(a.clone().group_signin());
+        });
+        let a = self.clone();
+        listen::<MouseEvent>(el::<HtmlElement>(&self.doc, "group-go")?.as_ref(), "click", false, move |_| {
+            wasm_bindgen_futures::spawn_local(a.clone().group_hosts());
+        });
+        let a = self.clone();
+        listen::<MouseEvent>(el::<HtmlElement>(&self.doc, "group-leave")?.as_ref(), "click", false, move |_| {
+            group::leave();
+            a.add_log("left the device group".into());
+            a.render_group();
+        });
+        self.render_group();
+        // Pick up the group's news (a revocation, this browser's cert) from the Worker.
+        let a = self.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            if group::membership().is_some() {
+                if let Err(e) = group::sync(&a.worker).await {
+                    a.add_log(format!("device group: {e:#}"));
+                }
+                a.render_group();
+            }
+        });
         let unpair: HtmlElement = el(&self.doc, "unpair")?;
         let a = self.clone();
         listen::<MouseEvent>(unpair.as_ref(), "click", false, move |_| {
@@ -434,6 +461,94 @@ impl App {
             }
         });
         Ok(())
+    }
+
+    /// The Device group part of the panel: hidden when this browser is in no group.
+    fn render_group(&self) {
+        let show = |id: &str, on: bool| {
+            if let Some(e) = self.doc.get_element_by_id(id) {
+                let _ = e.class_list().toggle_with_force("hide", !on);
+            }
+        };
+        let (note, pending, member) = match group::standing() {
+            group::Standing::None => {
+                show("group", false);
+                return;
+            }
+            group::Standing::Pending => (
+                "This browser joined your device group and waits to be signed in: touch a security key that is a root of the group (`hp2p group add-key` adds one).".to_string(),
+                true,
+                false,
+            ),
+            group::Standing::Member { members } => (format!("In your device group ({members} devices): the group's hosts connect with no code."), false, true),
+        };
+        show("group", true);
+        if let Some(e) = self.doc.get_element_by_id("group-note") {
+            e.set_text_content(Some(&note));
+        }
+        show("group-signin", pending);
+        show("group-go", member);
+        show("group-leave", true);
+    }
+
+    fn group_note(&self, text: &str) {
+        if let Some(e) = self.doc.get_element_by_id("group-note") {
+            e.set_text_content(Some(text));
+        }
+    }
+
+    /// Touch a security key that is a root of the group to sign this browser in.
+    async fn group_signin(self: Rc<Self>) {
+        self.group_note("Enter the key's PIN if asked, then touch it.");
+        let prf = match key::touch_prf(&self.worker).await {
+            Ok(p) => p,
+            Err(e) => return self.group_note(&format!("Security key: {e:#}")),
+        };
+        match group::admit_self(&self.worker, &prf).await {
+            Ok(()) => {
+                self.add_log("signed in to the device group".into());
+                self.render_group();
+            }
+            Err(e) => self.group_note(&format!("Signing in: {e:#}")),
+        }
+    }
+
+    /// List the group's hosts, and connect to one.
+    async fn group_hosts(self: Rc<Self>) {
+        let list_el = self.doc.get_element_by_id("group-list");
+        if let Some(l) = &list_el {
+            l.set_text_content(None);
+        }
+        let hosts = match group::hosts(&self.worker).await {
+            Ok(h) => h,
+            Err(e) => return self.group_note(&format!("Device group: {e:#}")),
+        };
+        let online: Vec<_> = hosts.iter().filter(|h| h.online).cloned().collect();
+        match online.as_slice() {
+            [] if hosts.is_empty() => self.group_note("No host is in the group yet: pair one with a device in the group (`hp2p pair` with the host's code)."),
+            [] => self.group_note("The group's hosts are offline right now."),
+            [one] => {
+                self.add_log(format!("device group: connecting to {}", one.name.clone().unwrap_or_default()));
+                self.clone().start_hp2p(Start::Group(one.id.clone()));
+            }
+            many => {
+                self.group_note("Which host?");
+                let Some(list) = list_el else { return };
+                for h in many {
+                    let Ok(b) = self.doc.create_element("button") else { continue };
+                    let _ = b.set_attribute("class", "plain");
+                    b.set_text_content(Some(h.name.as_deref().unwrap_or("a host")));
+                    let (a, dev) = (self.clone(), h.id.clone());
+                    listen::<MouseEvent>(b.as_ref(), "click", false, move |_| {
+                        if let Some(l) = a.doc.get_element_by_id("group-list") {
+                            l.set_text_content(None);
+                        }
+                        a.clone().start_hp2p(Start::Group(dev.clone()));
+                    });
+                    let _ = list.append_child(&b);
+                }
+            }
+        }
     }
 
     fn key_note(&self, text: &str) {

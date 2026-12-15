@@ -19,6 +19,9 @@ USAGE:
   rb-host key enroll      With a security key (YubiKey): touch it here once, then from any
                           device touch it to connect, with no code (`--name NAME`;
                           needs fido2-tools). `rb-host key` shows it, `key leave` stops it
+  rb-host group           The device group this host is in: pair it once with a device in
+                          your hp2p group, and every device in the group connects with no
+                          code. `group leave` leaves it; `group off|on` stays out of groups
   rb-host doctor          Check Chrome, the display, the network and the setup
   rb-host service install Start the host at login and keep it running (systemd user service)
   rb-host service remove  Stop doing that; `rb-host service status` shows how it is doing
@@ -257,6 +260,7 @@ async fn dispatch(words: Vec<String>) -> Result<i32> {
         "unpair" => bail!("say which device to forget: `rb-host unpair NAME` (names from `rb-host devices`), or `rb-host unpair all`"),
         "doctor" if none => commands::doctor(&parse(&[])?).await,
         "key" => commands::key(&parse(&[])?, rest).await,
+        "group" => commands::group(&parse(&[])?, rest).await,
         "service" if rest.len() == 1 => commands::service(&rest[0]),
         "service" => bail!("use `rb-host service install`, `rb-host service remove` or `rb-host service status`"),
         "config" if none => commands::config(),

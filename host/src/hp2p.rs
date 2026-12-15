@@ -267,11 +267,15 @@ fn show_code(site: &str, code: &str, lifetime: Duration) {
     state::update(|s| {
         s.pairing = Some(state::Pairing { code: code.into(), link: link.clone(), site: site.into(), expires: state::now() + lifetime.as_secs() })
     });
-    // Print the full QR code once; after that only the new code, so a terminal or the
-    // service's log isn't filled with QR codes every ten minutes.
+    // A code lasts about ten minutes and pairs one device, so a QR code left on screen goes
+    // stale and its link stops working. In a terminal, print the new one each time, saying so;
+    // in the service's log only the first, so it isn't filled with QR codes.
     static SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !SHOWN.swap(true, Ordering::Relaxed) {
+    let again = SHOWN.swap(true, Ordering::Relaxed);
+    if !again {
         println!("{}", pairing_text(site, code, lifetime.as_secs() / 60));
+    } else if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        println!("\nThe code above has expired or was used. A new one:\n{}", pairing_text(site, code, lifetime.as_secs() / 60));
     }
     info!("pairing code {code} ({link})");
 }

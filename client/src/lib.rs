@@ -227,6 +227,19 @@ pub fn start() -> Result<(), JsValue> {
         app.show_pairing(PairView::Unpaired);
         app.set_panel(true);
     }
+    // An invite link opened in a tab that already shows this page changes only the hash, and
+    // the page does not load again: pair from here too.
+    let a = app.clone();
+    listen::<web_sys::Event>(&win, "hashchange", true, move |_| {
+        let loc = a.win.location();
+        if let Some(code) = pair_code_in(&loc) {
+            if let (Ok(h), Ok(path), Ok(search)) = (a.win.history(), loc.pathname(), loc.search()) {
+                let _ = h.replace_state_with_url(&JsValue::NULL, "", Some(&format!("{path}{search}")));
+            }
+            a.set_panel(true);
+            a.clone().start_hp2p(Start::Code(code));
+        }
+    });
     let a = app.clone();
     listen::<web_sys::Event>(&win, "resize", true, move |_| a.clone().schedule_resize());
     app.fit_canvas();
@@ -326,6 +339,13 @@ impl App {
             }
             Info::PairFailed(why) => {
                 self.add_log(format!("pairing failed: {why}"));
+                // A code is good for one device and about ten minutes, and a QR code printed
+                // earlier can be an old one: say where the current one is.
+                let why = if why.contains("expired") {
+                    "that code has expired or was already used. Run `rb-host pair` on the host for the current one".to_string()
+                } else {
+                    why
+                };
                 self.hp2p.borrow_mut().take();
                 self.link.borrow_mut().take();
                 self.set_status(&format!("Pairing failed: {why}"));

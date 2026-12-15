@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::display::find_on_path;
 
@@ -14,6 +14,19 @@ pub const INDEX: &str = "https://googlechromelabs.github.io/chrome-for-testing/l
 
 const NAMES: &[&str] = &["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "brave-browser"];
 const PATHS: &[&str] = &["/opt/google/chrome/chrome", "/usr/lib/chromium/chromium", "/usr/lib/chromium-browser/chromium-browser"];
+
+/// How to install Google Chrome, which the host prefers to a downloaded copy: it comes with
+/// Google's package repository, so it updates with the system, and with an AppArmor profile
+/// and a setuid sandbox helper, so its sandbox runs where a downloaded copy's is blocked.
+pub const INSTALL_GOOGLE_CHROME: &str = "Install Google Chrome to get updates and a working sandbox; the host uses it by itself:\n\
+       Debian, Ubuntu: curl -fLO https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb \\\n\
+                       && sudo apt install ./google-chrome-stable_current_amd64.deb\n\
+       Fedora:         sudo dnf install https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm";
+
+/// Whether `browser` is a copy of Chrome for Testing that the host downloaded.
+pub fn is_downloaded(browser: &Path) -> bool {
+    browser.starts_with(cache_dir())
+}
 
 /// The Chrome installed on this machine, if any.
 pub fn installed() -> Option<PathBuf> {
@@ -49,7 +62,11 @@ pub async fn find_or_download(download: bool) -> Result<PathBuf> {
     }
     let cache = cache_dir();
     if let Some(p) = cached(&cache) {
-        info!(chrome = %p.display(), "using the Chrome downloaded earlier");
+        warn!(
+            chrome = %p.display(),
+            "using the Chrome for Testing downloaded earlier. It never updates itself. {}",
+            INSTALL_GOOGLE_CHROME
+        );
         return Ok(p);
     }
     if !download {

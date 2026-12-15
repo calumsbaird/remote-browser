@@ -67,6 +67,24 @@ if [ -n "$missing" ]; then
   say "  sudo pacman -S libxkbcommon pixman mesa                     # Arch"
 fi
 
+# The host runs the Chrome installed here, else downloads Chrome for Testing, which never
+# updates itself and whose sandbox AppArmor blocks on Ubuntu 23.10 and later. Google Chrome
+# brings its package repository (so it updates with the system) and an AppArmor profile.
+chrome=""
+for b in google-chrome google-chrome-stable chromium chromium-browser microsoft-edge brave-browser; do
+  command -v "$b" >/dev/null 2>&1 && { chrome="$b"; break; }
+done
+if [ -z "$chrome" ] && [ "$arch" = x86_64 ]; then
+  say ""
+  say "No Chrome is installed, so rb-host will download Chrome for Testing, which never updates."
+  say "For updates and a working sandbox, install Google Chrome first:"
+  say "  curl -fLO https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb && sudo apt install ./google-chrome-stable_current_amd64.deb   # Debian, Ubuntu"
+  say "  sudo dnf install https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm                                                  # Fedora"
+elif [ -z "$chrome" ]; then
+  say ""
+  say "No Chrome or Chromium is installed. Install Chromium with your package manager first."
+fi
+
 case ":$PATH:" in
   *":$dir:"*) run=rb-host ;;
   *) run="$dir/rb-host"; say ""; say "$dir isn't on your PATH: add it, or type the full path as below." ;;

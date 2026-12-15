@@ -65,6 +65,16 @@ For the GPU path the user running the host needs access to `/dev/dri/renderD*` (
 
 The browser is the Chrome or Chromium installed on the machine. Where there is none, the host downloads Chrome for Testing into `~/.cache/remote-browser` on first run, as Puppeteer and Playwright do (`--no-download` turns that off).
 
+Google Chrome itself is the best choice, and the host uses it whenever it is installed, ahead of a copy it downloaded earlier. Its package adds Google's repository, so it updates with the rest of the system, and it comes with an AppArmor profile and a setuid sandbox helper, so its sandbox runs on Ubuntu 23.10 and later, where AppArmor blocks the sandbox of a downloaded copy. Chrome for Testing never updates itself. On x86_64:
+
+```sh
+curl -fLO https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+sudo apt install ./google-chrome-stable_current_amd64.deb          # Debian, Ubuntu
+sudo dnf install https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm   # Fedora
+```
+
+A running browser keeps its version until it restarts, so restart rb-host (`systemctl --user restart rb-host` for the service) after Chrome updates. The profile carries over from Chrome for Testing, as Chrome is the same or newer. Google ships no Linux build for ARM: there, install Chromium.
+
 It runs as a normal headful browser with its own persistent profile (`--profile`), so logins stay between runs. It can't share your desktop Chrome's profile: Chrome no longer allows DevTools control of its default profile. The host drives it over a pipe, so no DevTools port is open, and stops it and its display when it exits.
 
 ```sh

@@ -48,6 +48,19 @@ pub enum ToClient {
     Error { message: String },
     /// Page mirroring, once the client has asked for it with [`ToHost::Mirror`].
     Mirror(mirror::Mirror),
+    // Native tabs. New variants go at the end, so a host and a client of different versions
+    // still understand each other's older messages and skip the newer ones.
+    /// The remote tab this viewer shows, sent when it is bound ([`ToHost::Tab`]) and whenever
+    /// it changes. `index` is its place in the tab's history, for the native back button.
+    Tab { id: String, url: String, title: String, index: u32 },
+    /// The page opened a new tab (a link with `target=_blank`, `window.open`): open a native
+    /// tab for it, which binds to `id`.
+    Opened { id: String, url: String },
+    /// The remote tab this viewer showed was closed.
+    Closed,
+    /// Another native tab or device is being shown now, so this viewer gets no pictures until
+    /// it is shown again or used.
+    Idle,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -76,6 +89,16 @@ pub enum ToHost {
     MirrorScroll { node: mirror::NodeId, x: f32, y: f32 },
     /// Ask for a resource the page loaded (image, font, stylesheet).
     MirrorFetch { url: String },
+    // Native tabs: each native tab of the client shows one remote tab. Sent before
+    // [`ToHost::Hello`], and again to bind to another tab. A host that predates these skips them.
+    /// Which remote tab to show: `id` from an earlier [`ToClient::Tab`] (kept by the native tab
+    /// across reloads), else a new tab at `url`, else the most recent tab no viewer shows.
+    /// `visible`: the native tab is on screen.
+    Tab { id: Option<String>, url: Option<String>, visible: bool },
+    /// The native tab was shown or hidden. The shown one gets the pictures.
+    Visible { on: bool },
+    /// Go to entry `index` of the tab's history (the native back and forward buttons).
+    History { index: u32 },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
@@ -228,6 +251,20 @@ mod tests {
         assert_eq!(decode::<ToClient>(&encode(&m)).unwrap(), m);
         let k = ToHost::Key(Key { down: true, key: "a".into(), code: "KeyA".into(), key_code: 65, mods: 0, repeat: false, text: Some("a".into()) });
         assert_eq!(decode::<ToHost>(&encode(&k)).unwrap(), k);
+    }
+
+    #[test]
+    fn tab_messages_keep_older_ones_where_they_were() {
+        // Older hosts and clients still read these: their place in the enum must not move.
+        assert_eq!(encode(&ToHost::Navigate { url: String::new() })[0], 7);
+        assert_eq!(encode(&ToHost::MirrorFetch { url: String::new() })[0], 13);
+        assert_eq!(encode(&ToClient::Mirror(mirror::Mirror::Stopped { reason: String::new() }))[0], 5);
+        for m in [ToHost::Tab { id: Some("T".into()), url: None, visible: true }, ToHost::Visible { on: false }, ToHost::History { index: 2 }] {
+            assert_eq!(decode::<ToHost>(&encode(&m)).unwrap(), m);
+        }
+        for m in [ToClient::Tab { id: "T".into(), url: "https://x.test/".into(), title: "x".into(), index: 1 }, ToClient::Opened { id: "U".into(), url: String::new() }, ToClient::Closed, ToClient::Idle] {
+            assert_eq!(decode::<ToClient>(&encode(&m)).unwrap(), m);
+        }
     }
 
     #[test]

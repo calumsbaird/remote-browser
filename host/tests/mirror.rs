@@ -103,6 +103,8 @@ async fn mirrors_the_page_and_maps_input_back() {
     let (tx, mut rx) = mpsc::channel(64);
     cmd_tx.send(Cmd::Connect { id: 1, tx }).await.unwrap();
     let msg = |msg| Cmd::Msg { id: 1, msg };
+    // A viewer gets the pictures, and the mirror, once it says hello.
+    cmd_tx.send(msg(ToHost::Hello { version: rb_proto::VERSION, width: 800, height: 600, scale: 1.0, video: false })).await.unwrap();
 
     // Nothing is captured until the viewer asks.
     tokio::time::sleep(Duration::from_millis(100)).await;

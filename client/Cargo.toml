@@ -33,6 +33,7 @@ features = [
   "EncodedVideoChunkType", "CodecState",
   "Location", "Navigator", "HtmlIFrameElement", "Node", "NodeList", "Text", "ShadowRoot", "ShadowRootInit", "ShadowRootMode",
   "Url", "HtmlTextAreaElement", "HtmlSelectElement", "Performance", "console", "CssStyleDeclaration", "AddEventListenerOptions", "FocusOptions", "Storage", "DomTokenList", "UrlSearchParams", "History", "Crypto", "HtmlLabelElement",
+  "BroadcastChannel", "VisibilityState", "PopStateEvent",
 ]
 
 [lints.rust]

@@ -426,6 +426,11 @@ impl Hp2pTransport {
         *self.out.borrow_mut() = Some(tx);
         (self.on_info)(Info::Route(Route::of(&s)));
         (self.on_state)(LinkState::Open);
+        // The other native tabs of this browser reach the host through this session.
+        let share = crate::tabs::get().filter(|sh| sh.leading());
+        if let Some(sh) = &share {
+            sh.session_up(s.clone());
+        }
 
         let write = async move {
             while let Some(b) = rx.recv().await {
@@ -472,6 +477,9 @@ impl Hp2pTransport {
         let all: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>> =
             vec![Box::pin(write), Box::pin(read), Box::pin(route), Box::pin(closed)];
         futures::future::select_all(all).await;
+        if let Some(sh) = share {
+            sh.session_down();
+        }
         self.out.borrow_mut().take();
         self.session.borrow_mut().take();
         s.conn.close(0u32.into(), b"bye");

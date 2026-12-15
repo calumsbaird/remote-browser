@@ -32,7 +32,8 @@ async fn mock_browser(log: Log) -> String {
             let method = v["method"].as_str().unwrap().to_string();
             let result = match method.as_str() {
                 "Target.getTargets" => json!({ "targetInfos": [{ "type": "page", "targetId": "T1", "url": "https://example.com/", "title": "Example" }] }),
-                "Target.attachToTarget" => json!({ "sessionId": if v["params"]["targetId"] == "T1" { "S1" } else { "S2" } }),
+                "Target.attachToTarget" => json!({ "sessionId": v["params"]["targetId"].as_str().unwrap().replace('T', "S") }),
+                "Target.createTarget" => json!({ "targetId": "T3" }),
                 "Target.getTargetInfo" => json!({ "targetInfo": { "targetId": v["params"]["targetId"], "url": "https://example.com/", "title": "Example" } }),
                 "Page.getNavigationHistory" => json!({ "currentIndex": 1, "entries": [{ "id": 10 }, { "id": 11 }] }),
                 _ => json!({}),
@@ -148,8 +149,9 @@ async fn viewer_sees_frames_and_drives_the_browser() {
     }
     assert_eq!(calls(&log, "Page.startScreencast").last().unwrap()["sessionId"], "S2");
 
-    // A second viewer takes over and the first is told.
+    // A second viewer takes over once it says hello, and the first is told.
     let (mut ws2, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?t=tok")).await.unwrap();
+    ws2.send(send(ToHost::Hello { version: rb_proto::VERSION, width: 800, height: 600, scale: 1.0, video: false })).await.unwrap();
     loop {
         if let ToClient::Error { message } = next_msg(&mut ws).await {
             assert!(message.contains("took over"));
@@ -157,4 +159,92 @@ async fn viewer_sees_frames_and_drives_the_browser() {
         }
     }
     assert_eq!(next_msg(&mut ws2).await, ToClient::Hello { version: rb_proto::VERSION });
+}
+
+/// Native tabs: each viewer shows its own remote tab, the one on screen gets the pictures, and a
+/// tab the page opens is offered to the native tab that shows the page.
+#[tokio::test]
+async fn native_tabs_each_show_their_own_tab() {
+    let log: Log = Default::default();
+    let url = mock_browser(log.clone()).await;
+    let (cdp, events) = Cdp::connect(&url).await.unwrap();
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(64);
+    tokio::spawn(driver::run(cdp, events, cmd_rx, driver::Options { jpeg_quality: 70, output: None, video: false }));
+    let client_dir = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../client/web"));
+    let app = server::router(server::Client::Dir(client_dir), "tok".into(), cmd_tx);
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let send = |m: ToHost| Message::Binary(rb_proto::encode(&m).into());
+    let hello = || ToHost::Hello { version: rb_proto::VERSION, width: 800, height: 600, scale: 1.0, video: false };
+    async fn tab_of(ws: &mut (impl StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin)) -> (String, String) {
+        loop {
+            if let ToClient::Tab { id, url, .. } = next_msg(ws).await {
+                return (id, url);
+            }
+        }
+    }
+    async fn frame(ws: &mut (impl StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin)) -> u32 {
+        loop {
+            if let ToClient::Frame { seq, .. } = next_msg(ws).await {
+                return seq;
+            }
+        }
+    }
+
+    // The first native tab, with no tab of its own yet, gets the tab that was open.
+    let (mut a, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?t=tok")).await.unwrap();
+    a.send(send(ToHost::Tab { id: None, url: None, visible: true })).await.unwrap();
+    a.send(send(hello())).await.unwrap();
+    assert_eq!(tab_of(&mut a).await.0, "T1");
+    frame(&mut a).await;
+
+    // A second one opened at an address gets a new tab there, and the pictures.
+    let (mut b, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?t=tok")).await.unwrap();
+    b.send(send(ToHost::Tab { id: None, url: Some("example.org".into()), visible: true })).await.unwrap();
+    b.send(send(hello())).await.unwrap();
+    assert_eq!(tab_of(&mut b).await.0, "T3");
+    assert_eq!(calls(&log, "Target.createTarget").last().unwrap()["params"]["url"], "https://example.org");
+    frame(&mut b).await;
+    loop {
+        if next_msg(&mut a).await == ToClient::Idle {
+            break;
+        }
+    }
+    assert_eq!(calls(&log, "Target.activateTarget").last().unwrap()["params"]["targetId"], "T3");
+
+    // Showing the first again switches the window back to its tab.
+    b.send(send(ToHost::Visible { on: false })).await.unwrap();
+    a.send(send(ToHost::Visible { on: true })).await.unwrap();
+    frame(&mut a).await;
+    assert_eq!(calls(&log, "Target.activateTarget").last().unwrap()["params"]["targetId"], "T1");
+
+    // Navigating from a native tab in the background moves its own tab, not the one shown.
+    b.send(send(ToHost::Navigate { url: "example.net".into() })).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(calls(&log, "Page.navigate").last().unwrap()["sessionId"], "S3");
+
+    // The native back button: an entry of the tab's history.
+    a.send(send(ToHost::History { index: 0 })).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let h = calls(&log, "Page.navigateToHistoryEntry");
+    assert_eq!((h.last().unwrap()["params"]["entryId"].as_i64(), h.last().unwrap()["sessionId"].as_str()), (Some(10), Some("S1")));
+
+    // The page opens a tab: the native tab showing it is told, and keeps its own tab in the window.
+    a.send(send(ToHost::Navigate { url: "newtab.test".into() })).await.unwrap();
+    loop {
+        if let ToClient::Opened { id, .. } = next_msg(&mut a).await {
+            assert_eq!(id, "T2");
+            break;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(calls(&log, "Target.activateTarget").last().unwrap()["params"]["targetId"], "T1");
+
+    // A reload of the second native tab comes back to its tab.
+    drop(b);
+    let (mut b2, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?t=tok")).await.unwrap();
+    b2.send(send(ToHost::Tab { id: Some("T3".into()), url: None, visible: false })).await.unwrap();
+    b2.send(send(hello())).await.unwrap();
+    assert_eq!(tab_of(&mut b2).await.0, "T3");
 }

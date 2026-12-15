@@ -378,31 +378,33 @@ async fn serve(s: Session, device: &str, path: &Path, cmds: &mpsc::Sender<Cmd>, 
             show_route(&ev, &dev);
         }
     });
-    let id = std::sync::atomic::AtomicU64::new(NEXT_ID.fetch_add(1, Ordering::Relaxed));
+    // Each native tab of the device's browser opens a stream of its own on the one session, so
+    // several can be served at once. A stream that is not a viewer's (an hp2p app in the device
+    // group saying hello) ends without one, and the session stays.
+    let viewers: std::sync::Mutex<Vec<(u64, tokio::task::JoinHandle<()>)>> = Default::default();
     let viewer = async {
         loop {
             let Some((send, recv)) = s.accept().await else {
                 debug!(device = %device, "the session stopped taking streams");
-                return std::future::pending().await;
+                return std::future::pending::<()>().await;
             };
-            let vid = id.load(Ordering::Relaxed);
+            let vid = NEXT_ID.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = mpsc::channel::<ToClient>(16);
             if cmds.send(Cmd::Connect { id: vid, tx }).await.is_err() {
                 return;
             }
-            let viewed = std::sync::atomic::AtomicBool::new(false);
-            tokio::select! {
-                r = write_loop(send, rx) => if let Err(e) = r { debug!("viewer stream: {e:#}") },
-                r = read_loop(recv, vid, cmds, &viewed) => if let Err(e) = r { debug!("viewer stream: {e:#}") },
-            }
-            let _ = cmds.send(Cmd::Disconnect { id: vid }).await;
-            if viewed.load(Ordering::Relaxed) {
-                return;
-            }
-            // Not a viewer: an hp2p app (in the device group) says hello on a stream of its
-            // own and keeps the session for group news. Keep serving the session.
-            debug!(device = %device, "a stream that wasn't a viewer's ended; the session stays");
-            id.store(NEXT_ID.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+            let cmds = cmds.clone();
+            let task = tokio::spawn(async move {
+                let viewed = std::sync::atomic::AtomicBool::new(false);
+                tokio::select! {
+                    r = write_loop(send, rx) => if let Err(e) = r { debug!("viewer stream: {e:#}") },
+                    r = read_loop(recv, vid, &cmds, &viewed) => if let Err(e) = r { debug!("viewer stream: {e:#}") },
+                }
+                let _ = cmds.send(Cmd::Disconnect { id: vid }).await;
+            });
+            let mut v = viewers.lock().unwrap();
+            v.retain(|(_, t)| !t.is_finished());
+            v.push((vid, task));
         }
     };
     let (route, rtt) = s.current_route();
@@ -417,7 +419,11 @@ async fn serve(s: Session, device: &str, path: &Path, cmds: &mpsc::Sender<Cmd>, 
         _ = removed(path) => info!(device = %device, "pairing removed; disconnecting the device"),
     }
     debug!(device = %device, reason = ?s.conn.close_reason(), "session ending");
-    let _ = cmds.send(Cmd::Disconnect { id: id.load(Ordering::Relaxed) }).await;
+    let ended: Vec<_> = viewers.lock().unwrap().drain(..).collect();
+    for (vid, task) in ended {
+        task.abort();
+        let _ = cmds.send(Cmd::Disconnect { id: vid }).await;
+    }
     events.abort();
     hellos.abort();
     // HP2P keeps listening while a session runs: the same device connecting again (a page

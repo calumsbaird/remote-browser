@@ -1,3 +1,4 @@
+/* From calumsbaird/hp2p@4d413eb2bc04bb12acc674c9d30ff459eaef2b4f worker/public/conn-view.css (scripts/sync-conn-view.sh). */
 /* The connection views (conn-view.js). Uses the host page's colours where it has them
    (--bg, --card, --text, --muted, --line, --soft, --accent, --ok, --warn, --bad, --mono),
    with defaults so any page can load it. */

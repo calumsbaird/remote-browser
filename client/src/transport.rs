@@ -169,6 +169,67 @@ impl Route {
     }
 }
 
+thread_local! {
+    /// The session in use now, for the connection views ([`snapshot`]).
+    static CURRENT: RefCell<Option<Rc<hp2p::Session>>> = const { RefCell::new(None) };
+    /// The Worker this page pairs on.
+    static WORKER: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// Everything the connection views draw, as JSON, in the shape `conn-view.js` takes
+/// (HP2P's `worker/public`). Addresses included: it stays on this device.
+pub fn snapshot() -> String {
+    let worker = WORKER.with(|w| w.borrow().clone());
+    let Some(s) = CURRENT.with(|c| c.borrow().clone()) else {
+        return serde_json::json!({ "state": "idle", "worker": worker }).to_string();
+    };
+    let (route, rtt) = s.current_route();
+    let report = s.report();
+    let webrtc = matches!(report.selected.as_str(), "webrtc" | "webrtc-direct" | "webrtc-turn");
+    let rec = s.pair_record();
+    serde_json::json!({
+        "state": s.state().as_str(),
+        "route": route,
+        "rtt_ms": rtt.map(|d| d.as_secs_f64() * 1000.0),
+        "report": report,
+        "path": if webrtc { s.path_detail() } else { None },
+        "timeline": s.timeline(),
+        "net": { "this": s.network(), "peer": s.peer_network() },
+        "candidates": s.candidates(),
+        "pairs": s.pairs_detail(),
+        "devices": { "this": null, "peer": rec.peer_device },
+        "worker": worker,
+    })
+    .to_string()
+}
+
+/// Keep this device's network (found by the page's NAT check) and tell the host.
+pub async fn share_network(info: hp2p::netinfo::NetInfo) {
+    let s = CURRENT.with(|c| c.borrow().clone());
+    if let Some(s) = s {
+        s.share_network(info).await;
+    }
+}
+
+fn current() -> Option<Rc<hp2p::Session>> {
+    CURRENT.with(|c| c.borrow().clone())
+}
+
+/// The STUN and TURN servers for the session, with fresh TURN credentials, as JSON
+/// `{iceServers, turn}`: the page checks each TURN transport with them.
+pub async fn ice_servers() -> anyhow::Result<String> {
+    let s = current().ok_or_else(|| anyhow::anyhow!("not connected"))?;
+    let (servers, turn) = s.ice_servers().await?;
+    Ok(serde_json::json!({ "iceServers": servers, "turn": turn }).to_string())
+}
+
+/// Try the direct route again now.
+pub async fn retry_direct() {
+    if let Some(s) = current() {
+        s.retry_direct().await;
+    }
+}
+
 /// A link to the host over HP2P. Pairs or reconnects, then keeps reconnecting until stopped.
 pub struct Hp2pTransport {
     worker: String,
@@ -188,6 +249,7 @@ impl Hp2pTransport {
         on_state: impl Fn(LinkState) + 'static,
         on_info: impl Fn(Info) + 'static,
     ) -> Rc<Self> {
+        WORKER.with(|w| *w.borrow_mut() = worker.clone());
         let t = Rc::new(Hp2pTransport {
             worker,
             out: RefCell::new(None),
@@ -307,6 +369,7 @@ impl Hp2pTransport {
     async fn session(self: Rc<Self>, s: hp2p::Session) -> anyhow::Result<()> {
         let s = Rc::new(s);
         *self.session.borrow_mut() = Some(s.clone());
+        CURRENT.with(|c| *c.borrow_mut() = Some(s.clone()));
         let me = self.clone();
         let ev = s.clone();
         wasm_bindgen_futures::spawn_local(async move {

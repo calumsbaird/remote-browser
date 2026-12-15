@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <meta name="description" content="Your own browser, running on your own machine, that you can pick up from any device and that feels local.">
 <title>remote-browser</title>
+<link rel="stylesheet" href="conn/conn-view.css">
 <style>
   :root { color-scheme: light dark; --bg: light-dark(#fff, #161616); --ink: light-dark(#111, #eee); --mut: light-dark(#666, #9a9a9a); --line: light-dark(#e2e2e2, #2e2e2e); --field: light-dark(#f1f1f1, #262626); --acc: light-dark(#e4002b, #ff3b55); }
   * { box-sizing: border-box; }
@@ -49,6 +50,18 @@
   .copy { position: relative; }
   .copy pre { padding-right: 64px !important; white-space: pre-wrap; word-break: break-all; }
   .copy-btn { position: absolute; top: 4px; right: 4px; height: 28px !important; }
+  /* Connection details: the connection views from HP2P (conn/), over the whole page. */
+  #conn-overlay { position: fixed; inset: 0; z-index: 4; overflow-y: auto; background: light-dark(#f6f7f9, #111); color: var(--ink);
+    --card: var(--bg); --text: var(--ink); --muted: var(--mut); --soft: var(--field); --accent: light-dark(#2f6feb, #6ea8fe);
+    --ok: light-dark(#1f883d, #3fb950); --warn: light-dark(#9a6700, #d29922); --bad: light-dark(#cf222e, #f85149); }
+  #conn-overlay header { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 10px; height: 3.2rem; padding: 0 16px;
+    background: light-dark(#f6f7f9, #111); border-bottom: 1px solid var(--line); }
+  #conn-overlay header h2 { flex: 1; font-size: 17px; margin: 0; }
+  #conn-root { max-width: 1080px; margin: 0 auto; padding: 0 14px 60px; }
+  #conn-root button { font: inherit; cursor: pointer; }
+  #conn-root button:not(.cv-tab) { background: var(--field); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 5px 12px; font-size: 14px; }
+  #conn-root button:not(.cv-tab):hover { border-color: var(--mut); }
+  #conn-log { max-height: none; }
   #log { max-height: 220px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; font-size: 12px; }
 </style>
 </head>
@@ -88,7 +101,7 @@
     <p id="key-note" class="mut hide"></p>
     <div id="key-list"></div>
   </div>
-  <p><button id="unpair" class="plain hide">Forget this host</button></p>
+  <p><button id="conn-open" class="plain">Connection details</button> <button id="unpair" class="plain hide">Forget this host</button></p>
   <details id="conn-log" class="hide"><summary class="mut">Connection log</summary><pre id="log"></pre></details>
 
   <h2>Settings</h2>
@@ -131,6 +144,11 @@
   <p>Code at <a href="https://github.com/calumsbaird/remote-browser">github.com/calumsbaird/remote-browser</a>, under MIT or Apache-2.0. The README there says how to build it from source.</p>
 </aside>
 
+<section id="conn-overlay" class="hide" role="dialog" aria-modal="true" aria-labelledby="conn-title">
+  <header><h2 id="conn-title">Connection</h2><button id="conn-close" class="plain">Close</button></header>
+  <div id="conn-root"></div>
+</section>
+
 <script>
   // The install command from this site, and the copy buttons.
   if (location.protocol === "https:") {
@@ -146,9 +164,82 @@
   }
 </script>
 <script type="module">
-  import init, { boot } from "./pkg/rb_client.js";
+  import init, { boot, connection_snapshot, connection_share_network, connection_ice_servers, connection_retry_direct } from "./pkg/rb_client.js";
+  import { createConnView } from "./conn/conn-view.js";
+  import { checkNat, checkTurn } from "./conn/netcheck.js";
   await init();
   boot();
+
+  // Connection details: HP2P's connection views, fed from this page's session.
+  const $ = (id) => document.getElementById(id);
+  const overlay = $("conn-overlay");
+  const logCopy = document.createElement("pre");
+  logCopy.id = "conn-log";
+  logCopy.className = "cv-card cv-mono cv-small";
+  let net = null, turn = null, open = false, view = null, natTried = false;
+  const json = (s) => { try { return JSON.parse(s); } catch { return null; } };
+  function snapshot() {
+    const s = json(connection_snapshot()) ?? { state: "idle" };
+    s.net = { this: s.net?.this ?? net, peer: s.net?.peer ?? null };
+    s.turn = turn;
+    s.timeline ??= [];
+    s.pairs ??= [];
+    return s;
+  }
+  function draw() {
+    if (!open) return;
+    logCopy.textContent = $("log").textContent || "Nothing logged yet.";
+    view.update(snapshot());
+  }
+  async function natCheck() {
+    natTried = true;
+    try {
+      net = await checkNat();
+      await connection_share_network(JSON.stringify(net)).catch(() => {});
+    } catch {}
+    draw();
+  }
+  async function turnCheck() {
+    if (turn?.running) return;
+    turn = { at: null, rows: turn?.rows ?? [], running: true };
+    draw();
+    try {
+      const cfg = JSON.parse(await connection_ice_servers());
+      const rows = [];
+      turn.rows = rows;
+      await checkTurn(cfg.iceServers, { onRow: (r) => { if (!rows.includes(r)) rows.push(r); draw(); } });
+      turn = { at: Date.now(), rows, running: false };
+    } catch (e) {
+      turn = { ...turn, running: false };
+      $("log").textContent += `\nTURN check failed: ${e.message ?? e}`;
+    }
+    draw();
+  }
+  function setOpen(on, tab) {
+    open = on;
+    overlay.classList.toggle("hide", !on);
+    if (on) {
+      view ??= createConnView($("conn-root"), {
+        logEl: logCopy,
+        onRetry: () => connection_retry_direct(),
+        onCheckNetwork: () => natCheck(),
+        onCheckTurn: () => turnCheck(),
+        onCopyReport: async () => {
+          const text = JSON.stringify({ ...snapshot(), log: $("log").textContent.split("\n").slice(-300) }, null, 2);
+          try { await navigator.clipboard.writeText(text); } catch {}
+        },
+      });
+      if (tab) view.show(tab);
+      if (!natTried) natCheck();
+      draw();
+      $("conn-close").focus();
+    }
+  }
+  $("conn-open").addEventListener("click", () => setOpen(true));
+  $("conn-close").addEventListener("click", () => setOpen(false));
+  overlay.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); setOpen(false); } });
+  setInterval(draw, 1000);
+  if (new URLSearchParams(location.search).get("view") === "connection") setOpen(true, new URLSearchParams(location.search).get("tab"));
 </script>
 </body>
 </html>

@@ -127,6 +127,34 @@ pub(crate) fn listen<E: JsCast + 'static>(target: &EventTarget, name: &str, pass
     cb.forget();
 }
 
+/// The connection views' snapshot as JSON (see `transport::snapshot`), for the page's
+/// Connection details.
+#[wasm_bindgen]
+pub fn connection_snapshot() -> String {
+    transport::snapshot()
+}
+
+/// This device's network, as JSON from the page's NAT check (`netcheck.js`): kept for the
+/// views and sent to the host.
+#[wasm_bindgen]
+pub async fn connection_share_network(json: String) -> Result<(), JsValue> {
+    let info: hp2p::netinfo::NetInfo = serde_json::from_str(&json).map_err(|e| JsValue::from_str(&format!("bad network info: {e}")))?;
+    transport::share_network(info).await;
+    Ok(())
+}
+
+/// The session's STUN and TURN servers as JSON `{iceServers, turn}`, for the TURN check.
+#[wasm_bindgen]
+pub async fn connection_ice_servers() -> Result<String, JsValue> {
+    transport::ice_servers().await.map_err(|e| JsValue::from_str(&format!("{e:#}")))
+}
+
+/// Ask the session to try a direct route again now.
+#[wasm_bindgen]
+pub async fn connection_retry_direct() {
+    transport::retry_direct().await;
+}
+
 /// Start the client. Expects #screen (canvas), #mirror (sandboxed iframe), #keys and #url (inputs), #status, #how,
 /// #handle, #panel, #cmd-ctrl and #mirror-on (checkboxes) and #back, #forward, #reload, #kbd, #reset-handle buttons.
 // Exported as `boot`: HP2P's browser API, linked into the same module, already has a `start`.

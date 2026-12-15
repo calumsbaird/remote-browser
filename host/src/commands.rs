@@ -524,9 +524,16 @@ pub async fn doctor(args: &Args) -> Result<i32> {
         Some(b)
     } else if let Some(b) = chrome::cached(&chrome::cache_dir()) {
         r.ok(&format!("Chrome for Testing, downloaded earlier: {}", b.display()));
+        if std::env::consts::ARCH == "x86_64" {
+            r.note(&format!("Chrome for Testing never updates itself. {}", chrome::INSTALL_GOOGLE_CHROME));
+        }
         Some(b)
     } else if std::env::consts::ARCH == "x86_64" && args.download {
-        r.note("no Chrome or Chromium installed; the host downloads Chrome for Testing (about 150 MB) on first start");
+        r.note(&format!(
+            "no Chrome or Chromium installed; the host downloads Chrome for Testing (about 150 MB) on first start, \
+             which never updates itself. {}",
+            chrome::INSTALL_GOOGLE_CHROME
+        ));
         None
     } else {
         r.fail(
@@ -554,7 +561,7 @@ pub async fn doctor(args: &Args) -> Result<i32> {
     {
         r.fail("this kernel turns off user namespaces, which Chrome's sandbox needs. Turn them on, or set RB_NO_SANDBOX=1 (less safe)");
     } else if read_trim("/proc/sys/kernel/apparmor_restrict_unprivileged_userns").as_deref() == Some("1")
-        && browser.as_ref().map(|b| b.starts_with(chrome::cache_dir())).unwrap_or(args.browser.is_none() && chrome::installed().is_none())
+        && browser.as_ref().map(|b| chrome::is_downloaded(b)).unwrap_or(args.browser.is_none() && chrome::installed().is_none())
     {
         r.fail(
             "AppArmor blocks the sandbox for a downloaded Chrome (Ubuntu 23.10 and later). Install Google Chrome or Chromium \

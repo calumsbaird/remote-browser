@@ -8,8 +8,9 @@
 #   RB_VERSION      a release tag such as v0.1.0 [default: the latest release]
 #   RB_INSTALL_DIR  where to put rb-host [default: ~/.local/bin]
 #   RB_BASE_URL     where the release files are [default: the GitHub release]
-#   RB_CHROME       yes, no or ask: install Google Chrome (x86_64, apt, dnf or zypper) when no
-#                   Chrome or Chromium is installed [default: ask, if there is a terminal]
+#   RB_BROWSER      chrome, brave, no or ask: install Google Chrome (x86_64; apt, dnf or zypper)
+#                   or Brave (Brave's own installer) for rb-host to run [default: ask, when there
+#                   is a terminal and no Chromium browser is installed]. RB_CHROME=yes is chrome.
 set -eu
 
 repo=calumsbaird/remote-browser
@@ -69,15 +70,19 @@ if [ -n "$missing" ]; then
   say "  sudo pacman -S libxkbcommon pixman mesa                     # Arch"
 fi
 
-# The host runs the Chrome installed here, else downloads Chrome for Testing, which never
-# updates itself and whose sandbox AppArmor blocks on Ubuntu 23.10 and later. Google Chrome's
-# package adds Google's repository (so it updates with the system), an AppArmor profile and
-# a setuid sandbox helper, so offer to install it.
-chrome=""
-for b in google-chrome google-chrome-stable chromium chromium-browser microsoft-edge brave-browser; do
-  command -v "$b" >/dev/null 2>&1 && { chrome="$b"; break; }
-done
-[ -z "$chrome" ] && [ -x /opt/google/chrome/chrome ] && chrome=/opt/google/chrome/chrome
+# The host runs the browser installed here (Google Chrome first, then Chromium, Edge, Brave,
+# Vivaldi), else downloads Chrome for Testing, which never updates itself and whose sandbox
+# AppArmor blocks on Ubuntu 23.10 and later. Google Chrome's and Brave's packages add their
+# repository (so the browser updates with the system) and an AppArmor profile, so offer one.
+installed_browser() {
+  for b in google-chrome google-chrome-stable /opt/google/chrome/chrome chromium chromium-browser \
+    microsoft-edge microsoft-edge-stable brave-browser brave /opt/brave.com/brave/brave vivaldi vivaldi-stable; do
+    if command -v "$b" >/dev/null 2>&1; then echo "$b"; return 0; fi
+  done
+  return 1
+}
+has_brave() { command -v brave-browser >/dev/null 2>&1 || [ -x /opt/brave.com/brave/brave ]; }
+has_chrome() { command -v google-chrome >/dev/null 2>&1 || [ -x /opt/google/chrome/chrome ]; }
 deb_url=https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
 rpm_url=https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm
 if [ "$(id -u)" = 0 ]; then as_root() { "$@"; }
@@ -85,6 +90,7 @@ elif command -v sudo >/dev/null 2>&1; then as_root() { sudo "$@"; }
 else as_root() { return 1; }
 fi
 install_chrome() {
+  [ "$arch" = x86_64 ] || { say "Google makes no Linux build of Chrome for ARM."; return 1; }
   if command -v apt-get >/dev/null 2>&1; then
     fetch "$deb_url" "$tmp/google-chrome.deb" || return 1
     chmod 644 "$tmp/google-chrome.deb"
@@ -94,43 +100,65 @@ install_chrome() {
   elif command -v zypper >/dev/null 2>&1; then
     as_root zypper --non-interactive install "$rpm_url" </dev/null || return 1
   else
-    return 2
+    say "No apt, dnf or zypper here to install Google Chrome with."
+    return 1
   fi
 }
-if [ -z "$chrome" ] && [ "$arch" = x86_64 ]; then
-  want="${RB_CHROME:-ask}"
-  if [ "$want" = ask ]; then
-    if (: </dev/tty) 2>/dev/null; then
-      say ""
-      say "No Chrome is installed. Google Chrome updates with the system and its sandbox works under"
-      say "AppArmor; without it, rb-host downloads Chrome for Testing, which never updates."
-      printf 'Install Google Chrome now (needs sudo)? [Y/n] '
-      read -r reply </dev/tty || reply=n
-      case "$reply" in [nN]*) want=no ;; *) want=yes ;; esac
-    else
-      want=no
-    fi
-  fi
-  if [ "$want" = yes ]; then
-    say "Installing Google Chrome"
-    if install_chrome; then
-      chrome=google-chrome
-      say "Installed $(google-chrome --version 2>/dev/null | sed "s/ *$//" || echo "Google Chrome"); it updates with the system."
-    else
-      say "Couldn't install Google Chrome; rb-host will download Chrome for Testing instead."
-    fi
-  fi
-  if [ -z "$chrome" ]; then
+# Brave's own installer adds its repository on apt, dnf, zypper, pacman and more, x86_64 and ARM.
+install_brave() {
+  fetch https://dl.brave.com/install.sh "$tmp/brave-install.sh" || return 1
+  sh "$tmp/brave-install.sh" </dev/null || return 1
+}
+
+# RB_BROWSER: chrome or brave installs that browser; no skips; ask (the default) asks when no
+# browser is installed. RB_CHROME=yes|no is its older name.
+want="${RB_BROWSER:-}"
+case "${RB_CHROME:-}" in yes) [ -n "$want" ] || want=chrome ;; no) [ -n "$want" ] || want=no ;; esac
+want="${want:-ask}"
+case "$want" in chrome | brave | no | ask) ;; *) die "RB_BROWSER takes chrome, brave, no or ask (not $want)." ;; esac
+current="$(installed_browser || true)"
+if [ "$want" = ask ] && [ -z "$current" ]; then
+  if [ "$arch" = x86_64 ]; then default=1; else default=2; fi
+  if (: </dev/tty) 2>/dev/null; then
     say ""
-    say "For updates and a working sandbox, install Google Chrome: run this installer again in a"
-    say "terminal (or with RB_CHROME=yes), or:"
-    say "  curl -fLO $deb_url && sudo apt install ./google-chrome-stable_current_amd64.deb   # Debian, Ubuntu"
-    say "  sudo dnf install $rpm_url   # Fedora"
+    say "rb-host needs a Chromium browser and none is installed. Installed from its package, it updates"
+    say "with the system and its sandbox works under AppArmor; otherwise rb-host downloads Chrome for"
+    say "Testing, which never updates. Install one now (needs sudo)?"
+    [ "$arch" = x86_64 ] && say "  1) Google Chrome"
+    say "  2) Brave"
+    say "  3) Neither"
+    printf 'Choose [%s]: ' "$default"
+    read -r reply </dev/tty || reply=3
+    case "${reply:-$default}" in 1) want=chrome ;; 2) want=brave ;; *) want=no ;; esac
+  else
+    want=no
   fi
-elif [ -z "$chrome" ]; then
+fi
+case "$want" in
+  chrome) label="Google Chrome"; has=has_chrome; ins=install_chrome ;;
+  brave) label="Brave"; has=has_brave; ins=install_brave ;;
+  *) label="" ;;
+esac
+if [ -n "$label" ]; then
+  if $has; then
+    say "$label is already installed."
+  else
+    say "Installing $label"
+    if $ins; then
+      say "Installed $label; it updates with the system."
+    else
+      say "Couldn't install $label."
+    fi
+  fi
+fi
+now="$(installed_browser || true)"
+if [ -z "$now" ]; then
   say ""
-  say "No Chrome or Chromium is installed, and Google makes no Linux build for ARM: install"
-  say "Chromium with your package manager."
+  say "No browser is installed, so rb-host will download Chrome for Testing, which never updates. To"
+  say "install one, run this installer again in a terminal, or with RB_BROWSER=chrome or RB_BROWSER=brave."
+elif [ "$want" = brave ] && has_brave && ! printf '%s' "$now" | grep -q brave; then
+  say ""
+  say "rb-host picks $now ahead of Brave. To use Brave: rb-host run --browser brave --save"
 fi
 
 case ":$PATH:" in

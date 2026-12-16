@@ -24,6 +24,9 @@ pub struct State {
     /// Paired devices by short id.
     #[serde(default)]
     pub devices: BTreeMap<String, Device>,
+    /// Profiles whose browser runs now.
+    #[serde(default)]
+    pub browsers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,7 +57,7 @@ struct Shared {
 static SHARED: Mutex<Shared> = Mutex::new(Shared { path: None, state: empty() });
 
 const fn empty() -> State {
-    State { pid: 0, version: String::new(), started: 0, local_url: None, pairing: None, pairing_off: false, devices: BTreeMap::new() }
+    State { pid: 0, version: String::new(), started: 0, local_url: None, pairing: None, pairing_off: false, devices: BTreeMap::new(), browsers: Vec::new() }
 }
 
 pub fn now() -> u64 {

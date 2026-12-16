@@ -61,6 +61,62 @@ pub enum ToClient {
     /// Another native tab or device is being shown now, so this viewer gets no pictures until
     /// it is shown again or used.
     Idle,
+    // Profiles: the host runs a browser for each profile that is open, each on a display of its
+    // own, so tabs in different profiles are drawn and streamed at the same time.
+    /// The host's profiles, the browsers installed and every open tab: sent when a viewer
+    /// connects (which also tells the client the host knows profiles), and when asked
+    /// ([`ToHost::Browsers`]).
+    Browsers(Browsers),
+    /// Which profile this viewer's tab is in, sent when it binds ([`ToHost::Open`],
+    /// [`ToHost::Tab`]). `None`: it is in none, so the client shows its start page (the
+    /// profile's browser was quit, or would not start). `default` is the host's default profile.
+    Bound { profile: Option<String>, default: String },
+    /// Something worth showing in the client's status line that is not an error, such as a
+    /// browser starting.
+    Status { message: String },
+}
+
+/// A profile: a browser's own folder of logins, history and settings. The host runs one browser
+/// for each profile that is open.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct Profile {
+    pub name: String,
+    /// The browser it runs in, as [`BrowserKind::id`]; empty for the host's own choice.
+    pub browser: String,
+    /// What to show for that browser, e.g. "Brave".
+    pub label: String,
+    pub running: bool,
+    pub starting: bool,
+    /// Unix seconds it was last opened; 0 for never.
+    pub used: u64,
+}
+
+/// A browser installed on the host.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct BrowserKind {
+    /// chrome, chromium, edge, brave or vivaldi.
+    pub id: String,
+    pub label: String,
+}
+
+/// An open remote tab.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct TabSummary {
+    pub profile: String,
+    pub id: String,
+    pub url: String,
+    pub title: String,
+    /// A native tab shows it now.
+    pub shown: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct Browsers {
+    pub profiles: Vec<Profile>,
+    /// The profile a tab opens in when none is named.
+    pub default: String,
+    pub installed: Vec<BrowserKind>,
+    pub tabs: Vec<TabSummary>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -99,6 +155,18 @@ pub enum ToHost {
     Visible { on: bool },
     /// Go to entry `index` of the tab's history (the native back and forward buttons).
     History { index: u32 },
+    // Profiles. A host that predates these skips them.
+    /// [`ToHost::Tab`], in a profile: its browser starts if it is not running. `profile: None`
+    /// is the profile that has the tab `id`, else the default one.
+    Open { profile: Option<String>, id: Option<String>, url: Option<String>, visible: bool },
+    /// Send [`ToClient::Browsers`].
+    Browsers,
+    /// Make a profile. `browser`: a [`BrowserKind::id`], or empty for the host's own choice.
+    NewProfile { name: String, browser: String },
+    /// Open tabs in this profile when none is named.
+    SetDefault { profile: String },
+    /// Stop a profile's browser. Its tabs go with it, as when a browser is quit.
+    Quit { profile: String },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
@@ -264,6 +332,31 @@ mod tests {
         }
         for m in [ToClient::Tab { id: "T".into(), url: "https://x.test/".into(), title: "x".into(), index: 1 }, ToClient::Opened { id: "U".into(), url: String::new() }, ToClient::Closed, ToClient::Idle] {
             assert_eq!(decode::<ToClient>(&encode(&m)).unwrap(), m);
+        }
+    }
+
+    #[test]
+    fn profile_messages_come_after_the_tab_ones() {
+        assert_eq!(encode(&ToHost::History { index: 0 })[0], 16);
+        assert_eq!(encode(&ToHost::Browsers)[0], 18);
+        assert_eq!(encode(&ToClient::Idle)[0], 9);
+        assert_eq!(encode(&ToClient::Status { message: String::new() })[0], 12);
+        let b = Browsers {
+            profiles: vec![Profile { name: "Work".into(), browser: "brave".into(), label: "Brave".into(), running: true, starting: false, used: 5 }],
+            default: "Work".into(),
+            installed: vec![BrowserKind { id: "brave".into(), label: "Brave".into() }],
+            tabs: vec![TabSummary { profile: "Work".into(), id: "T".into(), url: "https://x.test/".into(), title: "x".into(), shown: false }],
+        };
+        for m in [ToClient::Browsers(b), ToClient::Bound { profile: Some("Work".into()), default: "Default".into() }, ToClient::Bound { profile: None, default: String::new() }] {
+            assert_eq!(decode::<ToClient>(&encode(&m)).unwrap(), m);
+        }
+        for m in [
+            ToHost::Open { profile: Some("Work".into()), id: None, url: Some("https://x.test/".into()), visible: true },
+            ToHost::NewProfile { name: "Work".into(), browser: "brave".into() },
+            ToHost::SetDefault { profile: "Work".into() },
+            ToHost::Quit { profile: "Work".into() },
+        ] {
+            assert_eq!(decode::<ToHost>(&encode(&m)).unwrap(), m);
         }
     }
 

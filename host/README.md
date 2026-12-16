@@ -4,6 +4,7 @@
 
 Now:
 
+- Runs a browser for each profile that is open (`src/hub.rs`, `src/profiles.rs`): each on a display of its own and with a driver of its own, so tabs in different profiles stream at the same time. A viewer names its profile with `ToHost::Open`; the hub hands it to that profile's driver, starting the browser if needed, and replays what that driver has not seen (its size, whether it is on screen, the mirror).
 - Starts Chrome or Chromium with its own profile, on its own Xvfb display where Xvfb is installed (headless otherwise, or with `--headless`). `--cdp` uses a browser that is already running.
 - Streams the active tab as JPEG frames over the DevTools protocol, one frame in flight, so a slow link gets fewer, fresher frames.
 - Applies mouse, wheel, keyboard and pasted text; back, forward, reload and the address bar. Follows new tabs.
